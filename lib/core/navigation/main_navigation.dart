@@ -8,8 +8,14 @@ import '../../pages/dashboard/dashboard_page.dart';
 import '../../pages/evaluations/evaluations_page.dart';
 import '../../pages/notifications/notifications_page.dart';
 import '../../pages/schedule/schedule_page.dart';
+import '../../models/notificacion_app.dart';
+import '../../services/notification_badge_service.dart';
 import '../../services/notification_service.dart';
+import '../../services/translation_service.dart';
+import '../../widgets/app_status_snackbar.dart';
 import '../../widgets/main_bottom_nav.dart';
+import '../../widgets/comunicado_estudiantil.dart';
+import '../auth/session_controller.dart';
 
 enum SeccionPrincipal {
   inicio,
@@ -74,6 +80,8 @@ class _MainNavigationState extends State<MainNavigation> {
   bool _notificationScheduled = false;
   bool _bottomNavVisible = true;
   final GlobalKey _sectionContentKey = GlobalKey();
+  NotificationBadgeService? _badge;
+  NotificacionApp? _ultimoAviso;
 
   @override
   void initState() {
@@ -83,6 +91,13 @@ class _MainNavigationState extends State<MainNavigation> {
     // permanece activo al cambiar de sección, también después del Login.
     _notifications.notificationPayload.addListener(_onNotification);
     _onNotification();
+    if (widget.sectionBuilder == null &&
+        SessionController.differentiatedSession) {
+      final badge = _badge = NotificationBadgeService.instance;
+      badge.start();
+      _ultimoAviso = badge.avisoNuevo;
+      badge.addListener(_mostrarAvisoNuevo);
+    }
   }
 
   @override
@@ -91,7 +106,31 @@ class _MainNavigationState extends State<MainNavigation> {
       MainNavigation._activeState = null;
     }
     _notifications.notificationPayload.removeListener(_onNotification);
+    _badge?.removeListener(_mostrarAvisoNuevo);
     super.dispose();
+  }
+
+  void _mostrarAvisoNuevo() {
+    final aviso = _badge?.avisoNuevo;
+    if (aviso == null || identical(aviso, _ultimoAviso)) return;
+    _ultimoAviso = aviso;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      final espanol = TranslationService.instance.isSpanish;
+      showAppStatusSnackBar(
+        context,
+        message: espanol
+            ? 'Nueva notificación · ${aviso.titulo}'
+            : 'New notification · ${aviso.titulo}',
+        type: AppStatusType.info,
+        bottomMargin: 92,
+      );
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   void _onNotification() {
@@ -213,7 +252,7 @@ class _MainNavigationState extends State<MainNavigation> {
   @override
   Widget build(BuildContext context) {
     final bool isWeb = widget.isWebOverride ?? kIsWeb;
-    return PopScope<Object?>(
+    final navegacion = PopScope<Object?>(
       // En web, la entrada técnica que usa el motor para recibir popstate no
       // debe convertirse en una salida/reentrada a la misma PWA desde Inicio.
       // En Android, Inicio continúa delegando Atrás al sistema.
@@ -255,5 +294,9 @@ class _MainNavigationState extends State<MainNavigation> {
         ],
       ),
     );
+    return widget.sectionBuilder == null &&
+            SessionController.differentiatedSession
+        ? ComunicadosEstudiantiles(child: navegacion)
+        : navegacion;
   }
 }

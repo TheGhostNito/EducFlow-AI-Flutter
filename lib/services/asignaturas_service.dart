@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'realtime_academico.dart';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -309,6 +311,7 @@ class SupabaseAsignaturasDataSource implements AsignaturasDataSource {
   @override
   Stream<void> observarCambios(String uid) {
     RealtimeChannel? canal;
+    StreamSubscription<void>? recarga;
     late StreamController<void> controlador;
 
     void notificar(PostgresChangePayload _) {
@@ -317,6 +320,9 @@ class SupabaseAsignaturasDataSource implements AsignaturasDataSource {
 
     controlador = StreamController<void>(
       onListen: () {
+        recarga = observarRecargaAcademica(uid, () {
+          if (!controlador.isClosed) controlador.add(null);
+        });
         final filtro = PostgresChangeFilter(
           type: PostgresChangeFilterType.eq,
           column: 'usuario_uid',
@@ -352,6 +358,7 @@ class SupabaseAsignaturasDataSource implements AsignaturasDataSource {
             });
       },
       onCancel: () async {
+        await recarga?.cancel();
         final canalActual = canal;
         if (canalActual != null) await _supabase.removeChannel(canalActual);
       },

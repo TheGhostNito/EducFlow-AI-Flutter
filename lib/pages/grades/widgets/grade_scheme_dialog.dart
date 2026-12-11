@@ -550,7 +550,6 @@ class _GradeSchemeSheetState extends State<_GradeSchemeSheet> {
       keyboardType: const TextInputType.numberWithOptions(decimal: true),
       inputFormatters: const [DecimalTextInputFormatter(2)],
       onChanged: (_) => setState(() => _error = null),
-      onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
       decoration: InputDecoration(
         labelText: label,
         suffixText: '%',

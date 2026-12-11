@@ -1,4 +1,5 @@
 import 'package:eduflow_ai/services/user_preferences_service.dart';
+import 'package:eduflow_ai/services/time_format_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -65,6 +66,47 @@ void main() {
     expect(dataSource.rows[uid]?['formato_hora'], '12h');
   });
 
+  test(
+    '12 horas se recupera al reabrir, incluso desde la caché local',
+    () async {
+      dataSource.rows[uid] = {
+        'formato_hora': '24h',
+        'hora_tareas': '17:30:00',
+        'hora_evaluaciones': '08:15:00',
+      };
+      final first = TimeFormatService.forTesting(
+        service.setTimeFormat,
+        preferencesService: service,
+      );
+      addTearDown(first.dispose);
+      await first.loadCurrentUserPreferences();
+      expect(first.preference, TimeFormatPreference.h24);
+      await first.setPreference(TimeFormatPreference.h12);
+      expect(dataSource.lastUpdate, {'formato_hora': '12h'});
+      expect(dataSource.rows[uid]?['hora_tareas'], '17:30:00');
+
+      for (final offline in [false, true]) {
+        dataSource.offline = offline;
+        final reopenedPreferences = UserPreferencesService(
+          dataSource: dataSource,
+          uidProvider: () => uid,
+        );
+        final reopened = TimeFormatService.forTesting(
+          reopenedPreferences.setTimeFormat,
+          preferencesService: reopenedPreferences,
+        );
+        addTearDown(reopenedPreferences.dispose);
+        addTearDown(reopened.dispose);
+        await reopened.loadCurrentUserPreferences();
+        expect(reopened.preference, TimeFormatPreference.h12);
+        final reminders = (await reopenedPreferences.getPreferencesForUser(uid))
+            .notifications;
+        expect(reminders.taskReminderTime, '17:30');
+        expect(reminders.evaluationReminderTime, '08:15');
+      }
+    },
+  );
+
   test('no permite consultar ni escribir otro UID', () async {
     await expectLater(
       service.getPreferencesForUser('other-user'),
@@ -85,10 +127,13 @@ void main() {
 class _FakePreferencesDataSource implements UserPreferencesDataSource {
   final rows = <String, Map<String, dynamic>>{};
   Map<String, dynamic>? lastUpdate;
+  bool offline = false;
 
   @override
-  Future<Map<String, dynamic>?> get(String uid) async =>
-      rows[uid] == null ? null : Map<String, dynamic>.from(rows[uid]!);
+  Future<Map<String, dynamic>?> get(String uid) async {
+    if (offline) throw StateError('Sin conexión');
+    return rows[uid] == null ? null : Map<String, dynamic>.from(rows[uid]!);
+  }
 
   @override
   Future<void> insertIfMissing(Map<String, dynamic> values) async {

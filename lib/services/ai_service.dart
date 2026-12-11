@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'package:firebase_ai/firebase_ai.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show Supabase;
 
 import '../models/asignatura.dart';
 import '../models/evaluacion.dart';
-import '../models/nota.dart';
 import '../models/periodo_academico.dart';
 import '../models/plan_estudio.dart';
 import '../models/perfil_usuario.dart';
@@ -18,10 +18,13 @@ import 'ai_deterministic_query_service.dart';
 import 'ai_conversation_context.dart';
 import 'ai_failure_diagnostics.dart';
 import 'ai_function_calling_flow.dart';
+import 'ai_local_grades.dart';
+import 'ai_local_study_plan.dart';
+import 'ai_study_plan_dates.dart';
 import 'ai_schedule_context_builder.dart';
 import 'analisis_notas_ia_service.dart';
-import 'calculo_notas_service.dart';
 import 'evaluaciones_service.dart';
+import 'gemini_autorizado.dart';
 import 'notas_service.dart';
 import 'perfil_service.dart';
 import 'periodos_academicos_service.dart';
@@ -46,16 +49,23 @@ abstract interface class AiAssistantClient {
 abstract interface class AiStudyPlanProposalSource {
   PlanEstudioPropuesto? tomarUltimaPropuestaPlanEstudio();
 
+  void restaurarPlanEstudio(PlanEstudioPropuesto? propuesta);
+
   void descartarPlanEstudio(String planId);
 }
 
 class AiService implements AiAssistantClient, AiStudyPlanProposalSource {
-  AiService._();
+  AiService._() : _ahoraPlan = DateTime.now;
+
+  @visibleForTesting
+  AiService.conRelojDePlanes(this._ahoraPlan);
 
   static final AiService instance = AiService._();
-  static const String modelName = 'gemini-3.5-flash';
+  static const String modelName = modeloGeminiPiloto;
   static const double modelTemperature = 0.35;
   static const int modelMaxOutputTokens = 4096;
+
+  final DateTime Function() _ahoraPlan;
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final PerfilService _perfilService = PerfilService();
@@ -66,7 +76,6 @@ class AiService implements AiAssistantClient, AiStudyPlanProposalSource {
       PeriodosAcademicosService();
   final SesionesClaseService _sesionesClaseService = SesionesClaseService();
   final NotasService _notasService = NotasService.instance;
-  final CalculoNotasService _calculoNotasService = const CalculoNotasService();
   final AnalisisNotasIaService _analisisNotasIaService =
       const AnalisisNotasIaService();
   final PlanEstudioProposalBuilder _planEstudioBuilder =
@@ -87,12 +96,15 @@ class AiService implements AiAssistantClient, AiStudyPlanProposalSource {
   String? _chatUid;
   String? _conversationId;
   List<AiChatMessage> _loadedHistory = const [];
+  final List<({String pregunta, String respuesta})> _turnosPrivados = [];
   PlanEstudioPropuesto? _planEstudioActual;
   PlanEstudioPropuesto? _ultimaPropuestaPlanEstudio;
   final Set<String> _toolsConsultedThisRequest = {};
 
-  late final GenerativeModel _model = FirebaseAI.googleAI().generativeModel(
+  GenerativeModel _crearModelo(String uid) => crearModeloGemini(
     model: modelName,
+    operacion: OperacionGemini.chat,
+    uid: uid,
     generationConfig: GenerationConfig(
       temperature: modelTemperature,
       maxOutputTokens: modelMaxOutputTokens,
@@ -239,6 +251,7 @@ REGLAS IMPORTANTES:
     _chatUid = null;
     _conversationId = null;
     _loadedHistory = const [];
+    _turnosPrivados.clear();
     _planEstudioActual = null;
     _ultimaPropuestaPlanEstudio = null;
     _toolsConsultedThisRequest.clear();
@@ -257,6 +270,7 @@ REGLAS IMPORTANTES:
     }
 
     if (_conversationId != conversationId || _chatUid != user.uid) {
+      _turnosPrivados.clear();
       _planEstudioActual = null;
       _ultimaPropuestaPlanEstudio = null;
     }
@@ -304,10 +318,38 @@ REGLAS IMPORTANTES:
     }
 
     _ultimaPropuestaPlanEstudio = null;
+    final caso = CasoChatGemini.desdeConsulta(texto);
+    if (caso != null && (!geminiChatPrivado || caso != CasoChatGemini.ajuste)) {
+      return _resolverCasoPiloto(caso, texto == caso.es, user.uid);
+    }
     final Stopwatch requestStopwatch = Stopwatch()..start();
-    final String? deterministic = _planEstudioActual == null
-        ? await _deterministicQueryService.tryResolve(texto)
-        : null;
+    final clasificacion = _deterministicQueryService.classify(texto);
+    final conversacion = _conversationId!;
+    if (geminiChatPrivado &&
+        clasificacion != AiDeterministicQueryKind.grades &&
+        (clasificacion == AiDeterministicQueryKind.gemini ||
+            _esEdicionDePlan(texto) ||
+            AiStudyPlanDates.declaraExamen(texto))) {
+      final respuesta = await _resolverPlanLocal(
+        texto,
+        history,
+        conversacion,
+        user.uid,
+      );
+      if (respuesta != null) return respuesta;
+    }
+    if (clasificacion == AiDeterministicQueryKind.grades) {
+      final ingles = _deterministicQueryService.isEnglish(texto);
+      if (!await _admitidoParaContextoPrivado(conversacion, user.uid)) {
+        return _mensajeAccesoRestringido(ingles);
+      }
+      final datos = await _notasService.obtenerDatos();
+      _verificarConversacion(conversacion, user.uid);
+      return responderNotasLocales(texto, datos, ingles: ingles);
+    }
+    final String? deterministic = await _deterministicQueryService.tryResolve(
+      texto,
+    );
     if (deterministic != null) {
       requestStopwatch.stop();
       _registrarDiagnostico('assistant_request_completed', {
@@ -316,10 +358,19 @@ REGLAS IMPORTANTES:
       });
       return deterministic;
     }
+    if (geminiChatPrivado) {
+      return _enviarChatPrivado(texto, user.uid);
+    }
+    if (geminiPiloto) {
+      return 'Usa uno de los casos de IA del piloto: '
+          '${CasoChatGemini.values.map((caso) => caso.es).join(', ')}.\n'
+          'Choose one of the pilot AI exercises: '
+          '${CasoChatGemini.values.map((caso) => caso.en).join(', ')}.';
+    }
 
     _registrarDiagnostico('assistant_route_selected', {'route': 'gemini'});
     final textoModelo = _mensajeConPlanActual(texto);
-    final ChatSession chat = _model.startChat(
+    final ChatSession chat = _crearModelo(user.uid).startChat(
       history: _buildModelHistory(
         history.isEmpty ? _loadedHistory : history,
         texto,
@@ -367,6 +418,251 @@ REGLAS IMPORTANTES:
       // Una operación fallida no contamina el siguiente turno ni se reenvía.
       rethrow;
     }
+  }
+
+  Future<bool> _admitidoParaContextoPrivado(
+    String conversacion,
+    String uid,
+  ) async {
+    if (!geminiChatPrivado || !geminiPiloto) return true;
+    final admitido = await Supabase.instance.client.rpc<dynamic>(
+      'gemini_estudiante_actual',
+    );
+    _verificarConversacion(conversacion, uid);
+    return admitido == uid;
+  }
+
+  String _mensajeAccesoRestringido(bool ingles) => ingles
+      ? 'This academic assistant feature is restricted to admitted pilot students.'
+      : 'Esta función del asistente académico está disponible para estudiantes autorizados del piloto.';
+
+  bool _esEdicionDePlan(String texto) =>
+      AiLocalStudyPlan.esEdicion(texto) &&
+      (_deterministicQueryService.isStudyPlanIntent(texto) ||
+          AiLocalStudyPlan.refiereAlPlan(
+            texto,
+            conPlan: _planEstudioActual != null,
+          ));
+
+  Future<String?> _resolverPlanLocal(
+    String texto,
+    List<AiChatMessage> history,
+    String conversacion,
+    String uid,
+  ) async {
+    final actual = _planEstudioActual;
+    final esPlan = _deterministicQueryService.isStudyPlanIntent(texto);
+    final editar = _esEdicionDePlan(texto);
+    final anteriores = AiConversationContext.completedHistory(
+      history.isEmpty ? _loadedHistory : history,
+      currentMessage: texto,
+      maxMessages: 6,
+    );
+    var solicitud = texto;
+    final aclaraciones = <String>[];
+    final ahora = _ahoraPlan();
+    var fechaSolicitud = ahora;
+    final revisaPropuesta =
+        actual != null &&
+        AiStudyPlanDates.declaraExamen(texto) &&
+        anteriores.isNotEmpty &&
+        AiLocalStudyPlan.esRespuestaPropuesta(anteriores.last.text);
+    if (!esPlan && !editar) {
+      aclaraciones.add(texto);
+      AiChatMessage? inicio;
+      for (var i = anteriores.length - 1; i >= 1; i -= 2) {
+        final respuesta = anteriores[i].text;
+        if (!AiLocalStudyPlan.esAclaracion(respuesta) &&
+            !(revisaPropuesta &&
+                AiLocalStudyPlan.esRespuestaPropuesta(respuesta))) {
+          break;
+        }
+        final turno = anteriores[i - 1];
+        if (_deterministicQueryService.isStudyPlanIntent(turno.text)) {
+          inicio = turno;
+          break;
+        }
+        aclaraciones.insert(0, turno.text);
+      }
+      if (inicio == null) return null;
+      solicitud = inicio.text;
+      fechaSolicitud = inicio.createdAt.toLocal();
+    }
+    final ingles = _deterministicQueryService.isEnglish(solicitud);
+    if (!await _admitidoParaContextoPrivado(conversacion, uid)) {
+      return _mensajeAccesoRestringido(ingles);
+    }
+    if (editar && actual == null) {
+      return ingles
+          ? 'There is no pending study plan to modify.'
+          : 'No hay una propuesta pendiente para modificar.';
+    }
+    final asignaturasFuturo = _asignaturasService.obtenerTodas();
+    final (asignaturas, evaluaciones, tareas, horario) = await (
+      asignaturasFuturo,
+      _evaluacionesService.obtenerTodas(),
+      _tareasService.obtenerTodas(),
+      asignaturasFuturo.then(
+        (asignaturas) =>
+            _obtenerHorario(asignaturas: asignaturas, ahora: ahora),
+      ),
+    ).wait;
+    _verificarConversacion(conversacion, uid);
+    if (horario['exito'] != true) {
+      throw const FormatException(
+        'No fue posible consultar el horario académico.',
+      );
+    }
+    final resultado = const AiLocalStudyPlan().resolver(
+      consulta: solicitud,
+      ingles: ingles,
+      editar: editar,
+      asignaturas: asignaturas,
+      evaluaciones: evaluaciones,
+      tareas: tareas,
+      horario: horario,
+      ahora: ahora,
+      conversacion: conversacion,
+      actual: editar || revisaPropuesta ? actual : null,
+      fechaSolicitud: fechaSolicitud,
+      aclaraciones: aclaraciones,
+    );
+    if (resultado.propuesta case final PlanEstudioPropuesto propuesta) {
+      _planEstudioActual = propuesta;
+      _ultimaPropuestaPlanEstudio = propuesta;
+    }
+    return resultado.texto;
+  }
+
+  void _verificarConversacion(String? conversacion, String uid) {
+    if (_conversationId != conversacion || _auth.currentUser?.uid != uid) {
+      throw StateError('La sesión o conversación cambió.');
+    }
+  }
+
+  Future<String> _enviarChatPrivado(String texto, String uid) async {
+    if (!geminiTextoCompartible(texto)) {
+      throw const FormatException('Retira los datos personales o enlaces.');
+    }
+    final conversacion = _conversationId;
+    var bytes = utf8.encode(texto).length;
+    if (bytes > limiteBytesGeminiChat) {
+      throw const FormatException('El mensaje excede el límite del chat.');
+    }
+
+    final contexto = <Content>[];
+    // Solo conserva turnos enviados en esta sesión. El historial de la cuenta
+    // y los resultados de consultas locales no se envían al proveedor.
+    for (final turno in _turnosPrivados.reversed) {
+      bytes +=
+          utf8.encode(turno.pregunta).length +
+          utf8.encode(turno.respuesta).length;
+      if (bytes > limiteBytesGeminiChat) break;
+      contexto.insertAll(0, [
+        Content.text(turno.pregunta),
+        Content.model([TextPart(turno.respuesta)]),
+      ]);
+    }
+    final respuesta = await crearModeloGemini(
+      model: modelName,
+      operacion: OperacionGemini.chat,
+      uid: uid,
+      chatPrivado: true,
+    ).generateContent([...contexto, Content.text(texto)]);
+    _verificarConversacion(conversacion, uid);
+    final resultado = respuesta.text?.trim();
+    if (resultado == null || resultado.isEmpty) {
+      throw const FormatException('Respuesta vacía de Gemini.');
+    }
+    if (geminiTextoCompartible(resultado)) {
+      if (_turnosPrivados.length == 3) _turnosPrivados.removeAt(0);
+      _turnosPrivados.add((pregunta: texto, respuesta: resultado));
+    }
+    return resultado;
+  }
+
+  Future<String> _resolverCasoPiloto(
+    CasoChatGemini caso,
+    bool espanol,
+    String uid,
+  ) async {
+    final conversacion = _conversationId!;
+    final esPlan = caso != CasoChatGemini.consulta;
+    final actual = _planEstudioActual;
+    if (caso == CasoChatGemini.ajuste && actual == null) {
+      return espanol
+          ? 'Genera primero el plan sintético.'
+          : 'Generate the sample study plan first.';
+    }
+    final ramos = esPlan
+        ? (await _asignaturasService.obtenerTodas())
+              .where((ramo) => ramo.sigla?.toUpperCase() == 'SYN101')
+              .toList()
+        : const <Asignatura>[];
+    if (esPlan && ramos.length != 1) {
+      return espanol
+          ? 'Importa primero la asignatura ficticia SYN101 desde el horario del piloto.'
+          : 'Import the fictional SYN101 course from the pilot timetable first.';
+    }
+    final id = espanol ? caso.id : '${caso.id}_en';
+    final respuesta = await crearModeloGemini(
+      model: modelName,
+      operacion: OperacionGemini.chat,
+      uid: uid,
+    ).generateContent([Content.text(id)]);
+    if (_conversationId != conversacion || _auth.currentUser?.uid != uid) {
+      throw StateError('La sesión o conversación cambió.');
+    }
+    final texto = respuesta.text;
+    if (texto == null || texto.trim().isEmpty) {
+      throw const FormatException('Respuesta vacía de Gemini.');
+    }
+    if (!esPlan) return texto;
+
+    final datos = jsonDecode(texto);
+    if (datos is! Map ||
+        datos['sesiones'] is! List ||
+        (datos['sesiones'] as List).length != 2) {
+      throw const FormatException('El ejercicio requiere dos sesiones.');
+    }
+    final ahora = DateTime.now();
+    final hoy = DateTime(ahora.year, ahora.month, ahora.day);
+    final sesiones = (datos['sesiones'] as List).cast<Map>().map((sesion) {
+      final dia = sesion['dia'];
+      final duracion = caso == CasoChatGemini.ajuste ? 30 : 45;
+      if (dia is! int ||
+          (dia != 1 && dia != 3) ||
+          sesion['horaInicio'] != '18:00' ||
+          sesion['duracionMinutos'] != duracion) {
+        throw const FormatException('Día fuera del ejercicio sintético.');
+      }
+      return <String, Object?>{
+        'titulo': sesion['titulo'],
+        'actividad': sesion['actividad'],
+        'fecha': fechaPlanEstudioSql(
+          DateTime(hoy.year, hoy.month, hoy.day + dia),
+        ),
+        'horaInicio': sesion['horaInicio'],
+        'duracionMinutos': sesion['duracionMinutos'],
+      };
+    }).toList();
+    final propuesta = _planEstudioBuilder.build(
+      arguments: {
+        'asignaturaId': ramos.single.id,
+        'titulo': datos['titulo'],
+        'objetivo': datos['objetivo'],
+        'sesiones': sesiones,
+      },
+      asignaturas: ramos,
+      conversationId: conversacion,
+      now: ahora,
+      current: caso == CasoChatGemini.ajuste ? actual : null,
+    );
+    _planEstudioActual = propuesta;
+    _ultimaPropuestaPlanEstudio = propuesta;
+    return espanol
+        ? 'Revisa la propuesta de estudio de SYN101.'
+        : 'Review the proposed study plan for SYN101.';
   }
 
   AiModelTurn _convertirTurno(GenerateContentResponse response) {
@@ -488,10 +784,13 @@ REGLAS IMPORTANTES:
     };
   }
 
-  Future<Map<String, Object?>> _obtenerHorario() async {
+  Future<Map<String, Object?>> _obtenerHorario({
+    List<Asignatura>? asignaturas,
+    DateTime? ahora,
+  }) async {
     try {
-      final asignaturas = await _asignaturasService.obtenerTodas();
-      final tienePeriodos = asignaturas.any(
+      final ramos = asignaturas ?? await _asignaturasService.obtenerTodas();
+      final tienePeriodos = ramos.any(
         (asignatura) =>
             asignatura.periodoAcademicoId?.trim().isNotEmpty == true,
       );
@@ -509,10 +808,10 @@ REGLAS IMPORTANTES:
         sesiones = const [];
       }
       return _scheduleContextBuilder.build(
-        subjects: asignaturas,
+        subjects: ramos,
         periods: periodos,
         sessions: sesiones,
-        now: DateTime.now(),
+        now: ahora ?? DateTime.now(),
       );
     } catch (error) {
       _registrarDiagnostico('obtener_horario_failed', {
@@ -665,6 +964,12 @@ Si el usuario solicita una modificación del plan, llama nuevamente a proponerPl
   }
 
   @override
+  void restaurarPlanEstudio(PlanEstudioPropuesto? propuesta) {
+    _planEstudioActual = propuesta;
+    _ultimaPropuestaPlanEstudio = null;
+  }
+
+  @override
   void descartarPlanEstudio(String planId) {
     if (_planEstudioActual?.id == planId) {
       _planEstudioActual = null;
@@ -695,22 +1000,10 @@ Si el usuario solicita una modificación del plan, llama nuevamente a proponerPl
         final objetivo =
             datos.objetivos[asignatura.id]?.notaObjetivo ??
             datos.configuracion.notaAprobacion;
-        final entradas = evaluacionesAsignatura.map((evaluacion) {
-          return EntradaCalculoNota(
-            id: evaluacion.id,
-            nombre: evaluacion.titulo,
-            ponderacion: evaluacion.ponderacion,
-            notaReal: datos.calificaciones[evaluacion.id]?.nota,
-            notaHipotetica: resolucion.notasHipoteticas[evaluacion.id],
-          );
-        }).toList();
-        final resultado = _calculoNotasService.calcular(
-          evaluaciones: entradas,
-          configuracion: datos.configuracion,
-          objetivo: objetivo,
-          configuracionAsignatura:
-              datos.configuracionesCalculo[asignatura.id] ??
-              ConfiguracionCalculoAsignatura.directa(asignatura.id),
+        final resultado = calcularNotasAcademicas(
+          datos,
+          asignatura,
+          hipoteticas: resolucion.notasHipoteticas,
           notaPresentacionHipotetica: _doubleArgument(
             argumentos['notaPresentacionHipotetica'],
           ),

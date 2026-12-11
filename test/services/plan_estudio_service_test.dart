@@ -39,14 +39,18 @@ void main() {
         source.forUser('user-1').first.descripcion,
         contains('[EDUFLOW_PLAN_ESTUDIO:plan-1:session-1]'),
       );
-      expect(await service.obtenerIdsPlanesGuardados(), {'plan-1'});
+      expect(await service.obtenerEstadoPlanes([plan]), {
+        'plan-1': EstadoGuardadoPlan.completo,
+      });
 
       uid = 'user-2';
       final otherAccount = await service.guardar(plan);
       expect(otherAccount.creadas, 2);
       expect(source.forUser('user-2'), hasLength(2));
       expect(source.forUser('user-1'), hasLength(2));
-      expect(await service.obtenerIdsPlanesGuardados(), {'plan-1'});
+      expect(await service.obtenerEstadoPlanes([plan]), {
+        'plan-1': EstadoGuardadoPlan.completo,
+      });
     },
   );
 
@@ -65,12 +69,18 @@ void main() {
         service.guardar(_plan()),
         throwsA(isA<PlanEstudioPersistenceException>()),
       );
+      expect(await service.obtenerEstadoPlanes([_plan()]), {
+        'plan-1': EstadoGuardadoPlan.parcial,
+      });
       source.failCreationNumber = null;
       final retry = await service.guardar(_plan());
 
       expect(retry.creadas, 1);
       expect(retry.yaExistentes, 1);
       expect(source.forUser('user-1'), hasLength(2));
+      expect(await service.obtenerEstadoPlanes([_plan()]), {
+        'plan-1': EstadoGuardadoPlan.completo,
+      });
     },
   );
 

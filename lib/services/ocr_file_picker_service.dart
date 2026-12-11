@@ -8,12 +8,22 @@ class OcrPickedFile {
     required this.bytes,
     required this.mimeType,
     required this.sizeBytes,
+    this.copiaRevisada = false,
   });
 
   final String name;
   final Uint8List bytes;
   final String mimeType;
   final int sizeBytes;
+  final bool copiaRevisada;
+
+  OcrPickedFile comoCopiaRevisada() => OcrPickedFile(
+    name: name,
+    bytes: bytes,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    copiaRevisada: true,
+  );
 }
 
 class OcrFilePickerService {

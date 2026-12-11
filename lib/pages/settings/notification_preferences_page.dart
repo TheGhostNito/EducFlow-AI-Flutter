@@ -109,8 +109,10 @@ class _NotificationPreferencesPageState
     });
 
     final Future<void> operation = _saveQueue.then((_) async {
+      var saved = false;
       try {
         await _preferencesService.setNotificationPreferences(next);
+        saved = true;
         await _scheduler.syncNow();
       } catch (_) {
         if (!mounted) {
@@ -118,15 +120,21 @@ class _NotificationPreferencesPageState
         }
 
         if (version == _saveVersion) {
-          setState(() {
-            _preferences = previous;
-          });
+          if (!saved) {
+            setState(() {
+              _preferences = previous;
+            });
+          }
 
           showAppStatusSnackBar(
             context,
-            message: _spanish
-                ? 'No pudimos guardar las preferencias.'
-                : 'We could not save your preferences.',
+            message: saved
+                ? (_spanish
+                      ? 'Preferencias guardadas. No pudimos sincronizar los recordatorios.'
+                      : 'Preferences saved. We could not sync reminders.')
+                : (_spanish
+                      ? 'No pudimos guardar las preferencias.'
+                      : 'We could not save your preferences.'),
             type: AppStatusType.error,
           );
         }
@@ -163,7 +171,7 @@ class _NotificationPreferencesPageState
     final int hour = int.tryParse(parts.first) ?? 18;
     final int minute = parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0;
 
-    final TimeOfDay? selected = await showTimePicker(
+    final TimeOfDay? selected = await _timeFormatService.pickTime(
       context: context,
       initialTime: TimeOfDay(hour: hour, minute: minute),
     );

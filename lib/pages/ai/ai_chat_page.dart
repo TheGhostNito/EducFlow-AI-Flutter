@@ -15,10 +15,13 @@ import '../../services/supabase_ai_chat_history_repository.dart';
 import '../../services/ai_function_calling_flow.dart';
 import '../../services/ai_failure_diagnostics.dart';
 import '../../services/ai_service.dart';
+import '../../services/gemini_autorizado.dart';
 import '../../services/ai_study_plan_message_codec.dart';
 import '../../services/beta_notice_service.dart';
 import '../../services/plan_estudio_service.dart';
+import '../../services/time_format_service.dart';
 import '../../services/translation_service.dart';
+import '../../widgets/app_chat_style.dart';
 import '../../widgets/app_pressable.dart';
 import '../../widgets/app_status_snackbar.dart';
 import '../../widgets/beta_notice_dialog.dart';
@@ -63,6 +66,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   late final BetaNoticeCoordinator _betaNoticeService;
   late final SessionController _sessionController;
   final TranslationService _translationService = TranslationService.instance;
+  final TimeFormatService _timeFormatService = TimeFormatService.instance;
 
   final TextEditingController _messageController = TextEditingController();
 
@@ -74,6 +78,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   final Map<String, PlanEstudioPropuesto> _studyPlansByMessage = {};
   final Set<String> _savingStudyPlans = {};
   final Set<String> _savedStudyPlans = {};
+  final Set<String> _partialStudyPlans = {};
   final Set<String> _cancelledStudyPlans = {};
   String? _activeStudyPlanMessageId;
 
@@ -81,6 +86,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   bool _loadingConversation = true;
   bool _historyLoadError = false;
   bool _sending = false;
+  bool _confirmandoChatPrivado = false;
   bool _betaDialogInProgress = false;
   bool _betaDialogInvalidated = false;
   String? _lastFailedMessage;
@@ -379,6 +385,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           !_sessionController.isCurrentTicket(ticket) ||
           _conversation?.id != conversation.id ||
           _sending ||
+          _savingStudyPlans.isNotEmpty ||
           (!fromHistory && _pendingSend != null) ||
           (!fromHistory && ModalRoute.of(context)?.isCurrent != true)) {
         return;
@@ -438,7 +445,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> _openHistory() async {
-    if (_sending || _loadingConversation || _historyLoadError) {
+    if (_sending ||
+        _savingStudyPlans.isNotEmpty ||
+        _loadingConversation ||
+        _historyLoadError) {
       return;
     }
     final ticket = _sessionController.captureTicket();
@@ -491,15 +501,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             'leer_historial',
           );
           final restored = await _restoreStudyPlanHistory(messages);
+          if (!currentSession()) return;
 
           _aiService.iniciarConversacion(
             conversationId: active.id,
             history: restored.messages,
           );
-
-          if (!currentSession()) {
-            return;
-          }
 
           setState(() {
             ++_requestGeneration;
@@ -597,7 +604,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> _newChat() async {
-    if (_sending || _loadingConversation || _historyLoadError) {
+    if (_sending ||
+        _savingStudyPlans.isNotEmpty ||
+        _loadingConversation ||
+        _historyLoadError) {
       return;
     }
     final ticket = _sessionController.captureTicket();
@@ -704,11 +714,51 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   Future<void> _sendMessage({String? retryText}) async {
     final String text = (retryText ?? _messageController.text).trim();
 
-    if (text.isEmpty || _sending || _loadingConversation || _historyLoadError) {
+    if (text.isEmpty ||
+        _sending ||
+        _savingStudyPlans.isNotEmpty ||
+        _loadingConversation ||
+        _historyLoadError) {
       return;
     }
     final sessionTicket = _sessionController.captureTicket();
     if (sessionTicket == null) return;
+    if (geminiChatPrivado) {
+      if (_confirmandoChatPrivado) return;
+      _confirmandoChatPrivado = true;
+      try {
+        final confirmado = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(_spanish ? 'Revisa el mensaje' : 'Review your message'),
+            content: SingleChildScrollView(
+              child: Text(
+                _spanish
+                    ? 'Si la consulta usa Gemini, Google puede revisar el texto. Retira datos personales, sensibles o confidenciales antes de enviarlo.\n\n$text'
+                    : 'If the query uses Gemini, Google may review it. Remove personal, sensitive or confidential information before sending.\n\n$text',
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(_spanish ? 'Volver' : 'Back'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(_spanish ? 'Confirmar envío' : 'Confirm and send'),
+              ),
+            ],
+          ),
+        );
+        if (confirmado != true ||
+            !mounted ||
+            !_sessionController.isCurrentTicket(sessionTicket)) {
+          return;
+        }
+      } finally {
+        _confirmandoChatPrivado = false;
+      }
+    }
     final _AiPendingSend pending =
         _pendingSend != null &&
             _lastFailedMessage == text &&
@@ -953,7 +1003,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           id: id,
           role: AiChatRole.assistant,
           text: text,
-          createdAt: DateTime.now(),
+          createdAt: DateTime.now().toUtc(),
           isError: true,
         ),
       );
@@ -1038,7 +1088,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                         : _buildConversation(dark),
                   ),
 
-                  _buildComposer(dark),
+                  _buildComposer(),
                 ],
               ),
             ),
@@ -1126,11 +1176,13 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             ),
           ),
 
-          _headerButton(
-            dark: dark,
-            icon: Icons.edit_square,
-            onTap: _sending ? null : _newChat,
-            accent: true,
+          TextFieldTapRegion(
+            child: _headerButton(
+              dark: dark,
+              icon: Icons.edit_square,
+              onTap: _sending ? null : _newChat,
+              accent: true,
+            ),
           ),
 
           const SizedBox(width: 7),
@@ -1188,7 +1240,20 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // =========================================================
 
   Widget _buildEmptyState(bool dark) {
-    final List<_SuggestionData> suggestions = _spanish
+    final List<_SuggestionData> suggestions = geminiPiloto && !geminiChatPrivado
+        ? [
+            _SuggestionData(
+              icon: Ionicons.sparkles,
+              title: CasoChatGemini.consulta.prompt(_spanish),
+              prompt: CasoChatGemini.consulta.prompt(_spanish),
+            ),
+            _SuggestionData(
+              icon: Icons.calendar_today_outlined,
+              title: CasoChatGemini.plan.prompt(_spanish),
+              prompt: CasoChatGemini.plan.prompt(_spanish),
+            ),
+          ]
+        : _spanish
         ? const [
             _SuggestionData(
               icon: Icons.calendar_today_outlined,
@@ -1406,26 +1471,22 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           child: Container(
             constraints: const BoxConstraints(maxWidth: 520),
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF6266F3), Color(0xFF5256E8)],
-              ),
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(21),
-                topRight: Radius.circular(8),
-                bottomLeft: Radius.circular(21),
-                bottomRight: Radius.circular(21),
-              ),
-            ),
-            child: Text(
-              message.text,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 14,
-                height: 1.45,
-              ),
+            decoration: appChatOwnBubbleDecoration,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  message.text,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                _buildMessageTime(message, Colors.white70),
+              ],
             ),
           ),
         ),
@@ -1442,14 +1503,30 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           const SizedBox(width: 10),
 
           Expanded(
-            child: message.isError
-                ? _buildErrorMessage(dark, message)
-                : _buildAiResponse(dark, message),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                message.isError
+                    ? _buildErrorMessage(dark, message)
+                    : _buildAiResponse(dark, message),
+                const SizedBox(height: 4),
+                _buildMessageTime(
+                  message,
+                  dark ? const Color(0xFFB1B6C0) : const Color(0xFF6B7280),
+                ),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
+
+  Widget _buildMessageTime(AiChatMessage message, Color color) => Text(
+    _timeFormatService.formatInstant(context, message.createdAt),
+    key: ValueKey('chat-time-${message.id}'),
+    style: TextStyle(color: color, fontSize: 10),
+  );
 
   Widget _buildAiResponse(bool dark, AiChatMessage message) {
     final plan = _studyPlansByMessage[message.id];
@@ -1512,10 +1589,16 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     required PlanEstudioPropuesto plan,
   }) {
     final saving = _savingStudyPlans.contains(plan.id);
-    final saved = _savedStudyPlans.contains(plan.id);
-    final cancelled = _cancelledStudyPlans.contains(plan.id);
+    final latestRevision =
+        _studyPlansByMessage.entries
+            .lastWhere((entry) => entry.value.id == plan.id)
+            .key ==
+        messageId;
+    final saved = latestRevision && _savedStudyPlans.contains(plan.id);
+    final partial = latestRevision && _partialStudyPlans.contains(plan.id);
+    final cancelled = latestRevision && _cancelledStudyPlans.contains(plan.id);
     final active = _activeStudyPlanMessageId == messageId;
-    final superseded = !active && !saved && !cancelled;
+    final superseded = !active && !saved && !partial && !cancelled;
 
     return Container(
       key: ValueKey('study-plan-${plan.id}'),
@@ -1602,17 +1685,20 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               spacing: 8,
               runSpacing: 7,
               children: [
-                OutlinedButton.icon(
-                  key: ValueKey('modify-study-plan-${plan.id}'),
-                  onPressed: saving
-                      ? null
-                      : () => _prepareStudyPlanModification(plan),
-                  icon: const Icon(Icons.edit_outlined, size: 17),
-                  label: Text(_spanish ? 'Modificar' : 'Modify'),
-                ),
+                if (!partial)
+                  TextFieldTapRegion(
+                    child: OutlinedButton.icon(
+                      key: ValueKey('modify-study-plan-${plan.id}'),
+                      onPressed: saving || _sending
+                          ? null
+                          : () => _prepareStudyPlanModification(plan),
+                      icon: const Icon(Icons.edit_outlined, size: 17),
+                      label: Text(_spanish ? 'Modificar' : 'Modify'),
+                    ),
+                  ),
                 FilledButton.icon(
                   key: ValueKey('save-study-plan-${plan.id}'),
-                  onPressed: saving
+                  onPressed: saving || _sending
                       ? null
                       : () => _saveStudyPlan(plan, messageId),
                   style: FilledButton.styleFrom(
@@ -1628,15 +1714,20 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                           ),
                         )
                       : const Icon(Icons.calendar_month_outlined, size: 17),
-                  label: Text(_spanish ? 'Guardar' : 'Save'),
+                  label: Text(
+                    partial
+                        ? (_spanish ? 'Completar guardado' : 'Finish saving')
+                        : (_spanish ? 'Guardar' : 'Save'),
+                  ),
                 ),
-                TextButton(
-                  key: ValueKey('cancel-study-plan-${plan.id}'),
-                  onPressed: saving
-                      ? null
-                      : () => _cancelStudyPlan(plan, messageId),
-                  child: Text(_spanish ? 'Cancelar' : 'Cancel'),
-                ),
+                if (!partial)
+                  TextButton(
+                    key: ValueKey('cancel-study-plan-${plan.id}'),
+                    onPressed: saving || _sending
+                        ? null
+                        : () => _cancelStudyPlan(plan, messageId),
+                    child: Text(_spanish ? 'Cancelar' : 'Cancel'),
+                  ),
               ],
             ),
           if (saved) ...[
@@ -1657,8 +1748,14 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   Widget _buildStudySession(bool dark, SesionPlanEstudio session) {
     final date = MaterialLocalizations.of(context)
         .formatMediumDate(session.fecha);
-    final end = TimeOfDay.fromDateTime(session.fin).format(context);
-    final start = TimeOfDay.fromDateTime(session.inicio).format(context);
+    final start = _timeFormatService.formatStoredTime(
+      context,
+      session.horaInicio,
+    );
+    final end = _timeFormatService.formatTime(
+      context,
+      TimeOfDay.fromDateTime(session.fin),
+    );
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1730,7 +1827,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   );
 
   void _prepareStudyPlanModification(PlanEstudioPropuesto plan) {
-    _messageController.text = _spanish
+    _messageController.text = geminiPiloto && !geminiChatPrivado
+        ? CasoChatGemini.ajuste.prompt(_spanish)
+        : _spanish
         ? 'Quiero modificar este plan: '
         : 'I want to modify this plan: ';
     _messageController.selection = TextSelection.collapsed(
@@ -1781,14 +1880,23 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     PlanEstudioPropuesto plan,
     String messageId,
   ) async {
-    if (_savingStudyPlans.contains(plan.id) ||
-        _savedStudyPlans.contains(plan.id)) {
+    if (_sending ||
+        _savingStudyPlans.isNotEmpty ||
+        _savedStudyPlans.contains(plan.id) ||
+        (_activeStudyPlanMessageId != messageId &&
+            !_partialStudyPlans.contains(plan.id))) {
       return;
     }
+    final ticket = _sessionController.captureTicket();
+    final conversationId = _conversation?.id;
+    if (ticket == null || conversationId == null) return;
+    bool current() =>
+        _conversation?.id == conversationId &&
+        _sessionController.isCurrentTicket(ticket);
     setState(() => _savingStudyPlans.add(plan.id));
     try {
       final result = await _planEstudioPersistence.guardar(plan);
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       try {
         await _persistStudyPlanEvent(
           plan: plan,
@@ -1799,7 +1907,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         // Las tareas y sus marcadores siguen siendo la fuente de verdad. Si
         // este evento falla, la recarga recupera el estado desde ellas.
       }
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       (_aiService is AiStudyPlanProposalSource)
           ? (_aiService as AiStudyPlanProposalSource).descartarPlanEstudio(
               plan.id,
@@ -1807,6 +1915,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           : null;
       setState(() {
         _savedStudyPlans.add(plan.id);
+        _partialStudyPlans.remove(plan.id);
         _savingStudyPlans.remove(plan.id);
         if (_studyPlansByMessage[_activeStudyPlanMessageId]?.id == plan.id) {
           _activeStudyPlanMessageId = null;
@@ -1818,9 +1927,18 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             ? '${result.total} sesiones confirmadas en el Calendario.'
             : '${result.total} sessions confirmed in Calendar.',
       );
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _savingStudyPlans.remove(plan.id));
+    } catch (error) {
+      if (!mounted || !current()) return;
+      final parcial =
+          error is PlanEstudioPersistenceException &&
+          error.sesionesGuardadas > 0;
+      if (_aiService case final AiStudyPlanProposalSource source when parcial) {
+        source.descartarPlanEstudio(plan.id);
+      }
+      setState(() {
+        _savingStudyPlans.remove(plan.id);
+        if (parcial) _partialStudyPlans.add(plan.id);
+      });
       showAppStatusSnackBar(
         context,
         message: _spanish
@@ -1853,15 +1971,27 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
       }
     }
 
-    var savedPlans = eventStates.entries
+    final savedPlans = eventStates.entries
         .where((entry) => entry.value == AiStudyPlanEventState.saved)
         .map((entry) => entry.key)
         .toSet();
+    final partialPlans = <String>{};
     if (plansByMessage.isNotEmpty &&
         _planEstudioPersistence is PlanEstudioStatusReader) {
       try {
-        savedPlans = await (_planEstudioPersistence as PlanEstudioStatusReader)
-            .obtenerIdsPlanesGuardados();
+        final ultimas = {
+          for (final plan in plansByMessage.values) plan.id: plan,
+        };
+        final estados =
+            await (_planEstudioPersistence as PlanEstudioStatusReader)
+                .obtenerEstadoPlanes(ultimas.values);
+        for (final entry in estados.entries) {
+          if (entry.value == EstadoGuardadoPlan.completo) {
+            savedPlans.add(entry.key);
+          } else if (!savedPlans.contains(entry.key)) {
+            partialPlans.add(entry.key);
+          }
+        }
       } catch (_) {
         // Si la lectura de tareas falla, el último evento cifrado confirmado
         // conserva un estado seguro sin crear ni modificar actividades.
@@ -1876,17 +2006,19 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         )
         .map((entry) => entry.key)
         .toSet();
-    String? activeMessageId;
-    for (final entry in plansByMessage.entries) {
-      if (!savedPlans.contains(entry.value.id) &&
-          !cancelledPlans.contains(entry.value.id)) {
-        activeMessageId = entry.key;
-      }
-    }
+    final ultima = plansByMessage.entries.lastOrNull;
+    final activeMessageId =
+        ultima != null &&
+            !savedPlans.contains(ultima.value.id) &&
+            !partialPlans.contains(ultima.value.id) &&
+            !cancelledPlans.contains(ultima.value.id)
+        ? ultima.key
+        : null;
     return _RestoredStudyPlanHistory(
       messages: visibleMessages,
       plansByMessage: plansByMessage,
       savedPlans: savedPlans,
+      partialPlans: partialPlans,
       cancelledPlans: cancelledPlans,
       activeMessageId: activeMessageId,
     );
@@ -1900,16 +2032,26 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     _savedStudyPlans
       ..clear()
       ..addAll(restored.savedPlans);
+    _partialStudyPlans
+      ..clear()
+      ..addAll(restored.partialPlans);
     _cancelledStudyPlans
       ..clear()
       ..addAll(restored.cancelledPlans);
     _activeStudyPlanMessageId = restored.activeMessageId;
+    final assistant = _aiService;
+    if (assistant is AiStudyPlanProposalSource) {
+      (assistant as AiStudyPlanProposalSource).restaurarPlanEstudio(
+        restored.plansByMessage[restored.activeMessageId],
+      );
+    }
   }
 
   void _clearStudyPlans() {
     _studyPlansByMessage.clear();
     _savingStudyPlans.clear();
     _savedStudyPlans.clear();
+    _partialStudyPlans.clear();
     _cancelledStudyPlans.clear();
     _activeStudyPlanMessageId = null;
   }
@@ -2096,128 +2238,17 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // COMPOSER
   // =========================================================
 
-  Widget _buildComposer(bool dark) {
-    final bool canSend =
-        !_sending &&
-        !_loadingConversation &&
-        !_historyLoadError &&
-        _messageController.text.trim().isNotEmpty;
-
-    return SafeArea(
-      top: false,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-        color: Theme.of(context).scaffoldBackgroundColor,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 52, maxHeight: 132),
-              padding: const EdgeInsets.fromLTRB(17, 5, 6, 5),
-              decoration: BoxDecoration(
-                color: dark ? const Color(0xFF1C1C22) : Colors.white,
-                borderRadius: BorderRadius.circular(27),
-                border: Border.all(
-                  color: _focusNode.hasFocus
-                      ? _primaryColor
-                      : (dark
-                            ? const Color(0xFF393941)
-                            : const Color(0xFFDFE3EA)),
-                  width: _focusNode.hasFocus ? 1.15 : 1,
-                ),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _messageController,
-                      focusNode: _focusNode,
-                      minLines: 1,
-                      maxLines: 5,
-                      textCapitalization: TextCapitalization.sentences,
-                      keyboardType: TextInputType.multiline,
-                      textInputAction: TextInputAction.newline,
-                      onChanged: (_) {
-                        setState(() {});
-                      },
-                      onTapOutside: (_) {
-                        _focusNode.unfocus();
-                      },
-                      decoration: InputDecoration(
-                        hintText: _spanish
-                            ? 'Pregúntale a EducFlow AI'
-                            : 'Ask EducFlow AI',
-                        hintStyle: TextStyle(
-                          color: dark
-                              ? const Color(0xFF777E8B)
-                              : const Color(0xFF9CA3AF),
-                          fontSize: 13.5,
-                        ),
-                        border: InputBorder.none,
-                        enabledBorder: InputBorder.none,
-                        focusedBorder: InputBorder.none,
-                        disabledBorder: InputBorder.none,
-                        errorBorder: InputBorder.none,
-                        focusedErrorBorder: InputBorder.none,
-                        filled: false,
-                        isCollapsed: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          vertical: 13,
-                        ),
-                      ),
-                      style: TextStyle(
-                        color: dark
-                            ? const Color(0xFFF8FAFC)
-                            : const Color(0xFF1F2937),
-                        fontSize: 14,
-                        height: 1.35,
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(width: 8),
-
-                  AppPressable(
-                    scale: 0.88,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: canSend ? _sendMessage : null,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 160),
-                        width: 42,
-                        height: 42,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: canSend
-                              ? _primaryColor
-                              : (dark
-                                    ? const Color(0xFF2B2B33)
-                                    : const Color(0xFFE8EAF5)),
-                          shape: BoxShape.circle,
-                        ),
-                        child: _sending
-                            ? const _TinyThinkingDots()
-                            : Icon(
-                                Icons.arrow_upward_rounded,
-                                color: canSend
-                                    ? Colors.white
-                                    : (dark
-                                          ? const Color(0xFF777887)
-                                          : const Color(0xFFA0A3C7)),
-                                size: 21,
-                              ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _buildComposer() => AppChatComposer(
+    controller: _messageController,
+    focusNode: _focusNode,
+    placeholder: _spanish ? 'Pregúntale a EducFlow AI' : 'Ask EducFlow AI',
+    sendLabel: _spanish ? 'Enviar mensaje' : 'Send message',
+    allowSend: !_sending && !_loadingConversation && !_historyLoadError,
+    onSend: _sendMessage,
+    onChanged: (_) => setState(() {}),
+    sendingIndicator: _sending ? const _TinyThinkingDots() : null,
+    color: _primaryColor,
+  );
 }
 
 class _SuggestionData {
@@ -2313,6 +2344,7 @@ class _RestoredStudyPlanHistory {
     required this.messages,
     required this.plansByMessage,
     required this.savedPlans,
+    required this.partialPlans,
     required this.cancelledPlans,
     required this.activeMessageId,
   });
@@ -2320,6 +2352,7 @@ class _RestoredStudyPlanHistory {
   final List<AiChatMessage> messages;
   final Map<String, PlanEstudioPropuesto> plansByMessage;
   final Set<String> savedPlans;
+  final Set<String> partialPlans;
   final Set<String> cancelledPlans;
   final String? activeMessageId;
 }

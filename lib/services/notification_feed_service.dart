@@ -8,6 +8,7 @@ class NotificationFeedService {
   NotificationFeedService._();
 
   static final NotificationFeedService instance = NotificationFeedService._();
+  static String _horaOriginal(String value) => value;
 
   List<NotificacionApp> generar({
     required List<Asignatura> asignaturas,
@@ -98,7 +99,6 @@ class NotificationFeedService {
         final String ubicacion = _ubicacionClase(asignatura, bloque, spanish);
 
         late final String titulo;
-        late final String mensaje;
         late final GrupoNotificacionApp grupo;
 
         if (diferencia > 0 && diferencia <= 60) {
@@ -106,37 +106,32 @@ class NotificationFeedService {
               ? 'Tu clase comienza pronto'
               : 'Your class starts soon';
 
-          mensaje = spanish
-              ? '${asignatura.nombre} comienza a las '
-                    '${bloque.horaInicio}$ubicacion'
-              : '${asignatura.nombre} starts at '
-                    '${bloque.horaInicio}$ubicacion';
-
           grupo = GrupoNotificacionApp.reciente;
         } else if (diferencia > 60) {
           titulo = spanish
               ? 'Clase programada para hoy'
               : 'Class scheduled for today';
 
-          mensaje = spanish
-              ? '${asignatura.nombre} comienza a las '
-                    '${bloque.horaInicio}$ubicacion'
-              : '${asignatura.nombre} starts at '
-                    '${bloque.horaInicio}$ubicacion';
-
           grupo = GrupoNotificacionApp.reciente;
         } else {
           titulo = spanish ? 'Clase de hoy' : 'Today\'s class';
 
-          mensaje = spanish
-              ? '${asignatura.nombre} estaba programada de '
-                    '${bloque.horaInicio} a ${bloque.horaFin}$ubicacion'
-              : '${asignatura.nombre} was scheduled from '
-                    '${bloque.horaInicio} to ${bloque.horaFin}$ubicacion';
-
           grupo = minutosAhora > fin
               ? GrupoNotificacionApp.anterior
               : GrupoNotificacionApp.reciente;
+        }
+
+        String mensaje(String Function(String) format) {
+          final inicio = format(bloque.horaInicio);
+          if (diferencia > 0) {
+            return spanish
+                ? '${asignatura.nombre} comienza a las $inicio$ubicacion'
+                : '${asignatura.nombre} starts at $inicio$ubicacion';
+          }
+          final fin = format(bloque.horaFin);
+          return spanish
+              ? '${asignatura.nombre} estaba programada de $inicio a $fin$ubicacion'
+              : '${asignatura.nombre} was scheduled from $inicio to $fin$ubicacion';
         }
 
         resultado.add(
@@ -147,7 +142,8 @@ class NotificationFeedService {
             tipo: TipoNotificacionApp.clase,
             grupo: grupo,
             titulo: titulo,
-            mensaje: mensaje,
+            mensaje: mensaje(_horaOriginal),
+            mensajeConHoras: mensaje,
             fechaEvento: hoy,
             horaEvento: bloque.horaInicio,
             referenciaId: asignatura.id,
@@ -240,17 +236,9 @@ class NotificationFeedService {
 
       final String hora = tarea.horaEntrega?.trim() ?? '';
 
-      final String mensaje;
-
-      if (spanish) {
-        mensaje = hora.isEmpty
-            ? '${tarea.titulo} · $asignatura.'
-            : '${tarea.titulo} · $asignatura · $hora.';
-      } else {
-        mensaje = hora.isEmpty
-            ? '${tarea.titulo} · $asignatura.'
-            : '${tarea.titulo} · $asignatura · $hora.';
-      }
+      String mensaje(String Function(String) format) => hora.isEmpty
+          ? '${tarea.titulo} · $asignatura.'
+          : '${tarea.titulo} · $asignatura · ${format(hora)}.';
 
       resultado.add(
         NotificacionApp(
@@ -260,7 +248,8 @@ class NotificationFeedService {
               ? GrupoNotificacionApp.anterior
               : GrupoNotificacionApp.reciente,
           titulo: titulo,
-          mensaje: mensaje,
+          mensaje: mensaje(_horaOriginal),
+          mensajeConHoras: mensaje,
           fechaEvento: fecha,
           horaEvento: tarea.horaEntrega,
           referenciaId: tarea.id,
@@ -318,9 +307,9 @@ class NotificationFeedService {
 
       final String hora = evaluacion.hora?.trim() ?? '';
 
-      final String mensaje = hora.isEmpty
+      String mensaje(String Function(String) format) => hora.isEmpty
           ? '${evaluacion.titulo} · $tipo · $asignatura.'
-          : '${evaluacion.titulo} · $tipo · $asignatura · $hora.';
+          : '${evaluacion.titulo} · $tipo · $asignatura · ${format(hora)}.';
 
       resultado.add(
         NotificacionApp(
@@ -328,7 +317,8 @@ class NotificationFeedService {
           tipo: TipoNotificacionApp.evaluacion,
           grupo: GrupoNotificacionApp.reciente,
           titulo: titulo,
-          mensaje: mensaje,
+          mensaje: mensaje(_horaOriginal),
+          mensajeConHoras: mensaje,
           fechaEvento: fecha,
           horaEvento: evaluacion.hora,
           referenciaId: evaluacion.id,

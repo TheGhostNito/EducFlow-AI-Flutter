@@ -1,12 +1,23 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 
 import 'session_controller.dart';
+import 'verificacion_correo.dart';
 
 class AuthService {
-  AuthService({FirebaseAuth? firebaseAuth})
-    : _firebaseAuth = firebaseAuth ?? FirebaseAuth.instance;
+  AuthService({
+    FirebaseAuth? firebaseAuth,
+    VerificacionCorreo? verificacionCorreo,
+  }) : _firebaseAuth = firebaseAuth ?? FirebaseAuth.instance,
+       _verificacionCorreo =
+           verificacionCorreo ??
+           (firebaseAuth == null
+               ? null
+               : VerificacionCorreo(auth: firebaseAuth));
 
   final FirebaseAuth _firebaseAuth;
+  final VerificacionCorreo? _verificacionCorreo;
 
   User? get usuarioActual => _firebaseAuth.currentUser;
 
@@ -47,6 +58,8 @@ class AuthService {
       await usuario.reload();
     }
 
+    final verificacion = _verificacionCorreo ?? VerificacionCorreo.instance;
+    unawaited(verificacion.enviar(usuario.uid));
     return credencial;
   }
 

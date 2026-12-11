@@ -5,13 +5,17 @@ import 'package:eduflow_ai/core/auth/session_controller.dart';
 import 'package:eduflow_ai/models/ai_conversation.dart';
 import 'package:eduflow_ai/models/plan_estudio.dart';
 import 'package:eduflow_ai/pages/ai/ai_chat_page.dart';
+import 'package:eduflow_ai/pages/ai/ai_chat_history_page.dart';
 import 'package:eduflow_ai/services/ai_chat_history_service.dart';
 import 'package:eduflow_ai/services/ai_deterministic_query_service.dart';
 import 'package:eduflow_ai/services/ai_function_calling_flow.dart';
 import 'package:eduflow_ai/services/ai_service.dart';
 import 'package:eduflow_ai/services/ai_study_plan_message_codec.dart';
 import 'package:eduflow_ai/services/beta_notice_service.dart';
+import 'package:eduflow_ai/services/gemini_autorizado.dart';
 import 'package:eduflow_ai/services/plan_estudio_service.dart';
+import 'package:eduflow_ai/services/time_format_service.dart';
+import 'package:eduflow_ai/widgets/app_viewport.dart';
 import 'package:firebase_ai/firebase_ai.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +34,146 @@ void main() {
       publishableKey: 'sb_publishable_DmUj02VfZSkZOzoR11oq5A_TumX6rfA',
     );
   });
+
+  testWidgets('horas locales y reactivas en mensajes nuevos e históricos', (
+    tester,
+  ) async {
+    final service = TimeFormatService.instance;
+    service.applyUserPreference('24h', notify: false);
+    addTearDown(() => service.applyUserPreference('system', notify: false));
+    final historical = DateTime.utc(2020, 1, 2, 2, 14);
+    final conversation = AiConversation(
+      id: 'clock-chat',
+      title: 'Historial horario',
+      createdAt: historical,
+      updatedAt: historical,
+      lastMessageAt: historical,
+      messageCount: 1,
+      archived: false,
+    );
+    final history = _FakeAiHistory()
+      ..conversation = conversation
+      ..conversationsById[conversation.id] = conversation
+      ..messagesByChat[conversation.id] = [
+        AiChatMessage(
+          id: 'historical-clock',
+          role: AiChatRole.user,
+          text: 'Pregunta anterior',
+          createdAt: historical,
+        ),
+      ]
+      ..messageTime = (role) =>
+          DateTime.utc(2026, 10, 5, 2, role == AiChatRole.user ? 33 : 34);
+    final ai = _FakeAiAssistant((_) async => 'Respuesta nueva');
+    final session = _readyController();
+    addTearDown(() async {
+      session.controller.dispose();
+      await session.auth.close();
+    });
+
+    String hourLabel(DateTime instant, {required bool use24Hours}) {
+      final local = DateTime.fromMillisecondsSinceEpoch(
+        instant.millisecondsSinceEpoch,
+      );
+      final hour = local.hour;
+      final minute = local.minute.toString().padLeft(2, '0');
+      if (use24Hours) return '${hour.toString().padLeft(2, '0')}:$minute';
+      return '${(hour + 11) % 12 + 1}:$minute ${hour < 12 ? 'AM' : 'PM'}';
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) =>
+            service.applyToMediaQuery(AppViewport(child: child!)),
+        home: AiChatPage(
+          sessionController: session.controller,
+          betaNoticeService: _NoBetaNotice(),
+          aiService: ai,
+          historyService: history,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final oldLabel = find.byKey(const ValueKey('chat-time-historical-clock'));
+    expect(
+      tester.widget<Text>(oldLabel).data,
+      hourLabel(historical, use24Hours: true),
+    );
+    await _send(tester, 'Pregunta nueva');
+    await tester.pumpAndSettle();
+    expect(history.messages.map((message) => message.role), [
+      AiChatRole.user,
+      AiChatRole.assistant,
+    ]);
+    for (final use24Hours in [true, false]) {
+      service.applyUserPreference(use24Hours ? '24h' : '12h');
+      await tester.pumpAndSettle();
+      for (final message in history.messages) {
+        final label = find.byKey(ValueKey('chat-time-${message.id}'));
+        expect(
+          tester.widget<Text>(label).data,
+          hourLabel(message.createdAt, use24Hours: use24Hours),
+        );
+      }
+      expect(
+        history.messagesByChat[conversation.id]!.first.createdAt,
+        historical,
+      );
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(home: AiChatHistoryPage(historyService: history)),
+    );
+    await tester.pumpAndSettle();
+    final local = historical.toLocal();
+    final date =
+        '${local.day.toString().padLeft(2, '0')}/'
+        '${local.month.toString().padLeft(2, '0')}/${local.year}';
+    expect(
+      find.textContaining(
+        '$date · ${hourLabel(historical, use24Hours: false)}',
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'BUG-007 el compositor libera o conserva el foco según la acción',
+    (tester) async {
+      final history = _FakeAiHistory();
+      final ai = _FakeAiAssistant((_) async => 'Respuesta ficticia.');
+      final session = _readyController();
+      addTearDown(() async {
+        session.controller.dispose();
+        await session.auth.close();
+        tester.view.reset();
+      });
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 48);
+      await _pumpChat(tester, session.controller, ai, history);
+
+      final composer = find.byType(TextField);
+      await tester.enterText(composer, 'Hola');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 255);
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      await tester.tap(find.byIcon(Icons.edit_square));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      await tester.tap(find.text('EducFlow AI'));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      await _send(tester, 'Hola de nuevo');
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(find.text('Respuesta ficticia.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('I4: chat e historial usan el repositorio inyectado', (
     tester,
@@ -1073,6 +1217,94 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('restaura el borrador editable y guarda su última revisión', (
+    tester,
+  ) async {
+    final plan = _studyPlan();
+    final history = _FakeAiHistory();
+    final now = DateTime(2026, 11, 23, 18);
+    final conversation = AiConversation(
+      id: 'chat-plan',
+      title: 'Plan BPM',
+      createdAt: now,
+      updatedAt: now,
+      lastMessageAt: now,
+      messageCount: 1,
+      archived: false,
+    );
+    history
+      ..conversation = conversation
+      ..conversationsById[conversation.id] = conversation
+      ..messagesByChat[conversation.id] = [
+        AiChatMessage(
+          id: 'assistant-plan',
+          role: AiChatRole.assistant,
+          createdAt: now,
+          text: AiStudyPlanMessageCodec.encodeProposal(
+            'Revisa la propuesta.',
+            plan,
+          ),
+        ),
+      ];
+    final persistence = _FakeStudyPlanPersistence();
+    final session = _readyController();
+    addTearDown(() async {
+      session.controller.dispose();
+      await session.auth.close();
+    });
+    late final _FakeAiAssistant ai;
+    ai = _FakeAiAssistant((_) async {
+      final restored = ai.restoredPlans.last!;
+      final session = restored.sesiones.single;
+      ai._proposal = PlanEstudioPropuesto(
+        id: restored.id,
+        titulo: restored.titulo,
+        objetivo: restored.objetivo,
+        asignaturaId: restored.asignaturaId,
+        asignaturaNombre: restored.asignaturaNombre,
+        revision: 2,
+        sesiones: [
+          SesionPlanEstudio(
+            id: session.id,
+            titulo: session.titulo,
+            actividad: session.actividad,
+            fecha: session.fecha,
+            horaInicio: '19:00',
+            duracionMinutos: 30,
+          ),
+        ],
+      );
+      return 'Revisa el cambio.';
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AiChatPage(
+          sessionController: session.controller,
+          betaNoticeService: _NoBetaNotice(),
+          aiService: ai,
+          historyService: history,
+          planEstudioPersistence: persistence,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(ai.restoredPlans.last?.id, plan.id);
+    expect(persistence.calls, 0);
+    await _send(tester, 'Mueve la sesión 1 a las 19:00, por 30 minutos');
+    await tester.pumpAndSettle();
+    final save = find.byKey(const ValueKey('save-study-plan-plan-1'));
+    expect(save, findsOneWidget);
+    expect(persistence.calls, 0);
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(persistence.lastSaved?.revision, 2);
+    expect(persistence.lastSaved?.sesiones.single.horaInicio, '19:00');
+    expect(persistence.lastSaved?.sesiones.single.duracionMinutos, 30);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'reabre la tarjeta guardada sin duplicar sesiones ni exponer metadatos',
     (tester) async {
@@ -1165,6 +1397,7 @@ Future<void> _pumpChat(
 }) async {
   await tester.pumpWidget(
     MaterialApp(
+      builder: (context, child) => AppViewport(child: child!),
       home: AiChatPage(
         sessionController: sessionController,
         betaNoticeService: _NoBetaNotice(),
@@ -1188,6 +1421,14 @@ Future<void> _send(WidgetTester tester, String message) async {
   expect(sendButton.hitTestable(), findsOneWidget);
   await tester.tap(sendButton.hitTestable());
   await tester.pump();
+  if (geminiChatPrivado) {
+    await tester.pump(const Duration(milliseconds: 200));
+    final confirm = find.text('Confirmar envío');
+    expect(confirm, findsOneWidget);
+    await tester.tap(confirm);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+  }
 }
 
 void _simulateFocusReturn(WidgetTester tester) {
@@ -1219,6 +1460,7 @@ class _FakeAiAssistant implements AiAssistantClient, AiStudyPlanProposalSource {
   final List<List<AiChatMessage>> histories = [];
   final List<List<AiChatMessage>> initializedHistories = [];
   final List<String> discardedPlanIds = [];
+  final List<PlanEstudioPropuesto?> restoredPlans = [];
   PlanEstudioPropuesto? _proposal;
 
   @override
@@ -1249,6 +1491,11 @@ class _FakeAiAssistant implements AiAssistantClient, AiStudyPlanProposalSource {
   }
 
   @override
+  void restaurarPlanEstudio(PlanEstudioPropuesto? propuesta) {
+    restoredPlans.add(propuesta);
+  }
+
+  @override
   void descartarPlanEstudio(String planId) {
     discardedPlanIds.add(planId);
     if (_proposal?.id == planId) _proposal = null;
@@ -1258,17 +1505,23 @@ class _FakeAiAssistant implements AiAssistantClient, AiStudyPlanProposalSource {
 class _FakeStudyPlanPersistence
     implements PlanEstudioPersistence, PlanEstudioStatusReader {
   int calls = 0;
+  PlanEstudioPropuesto? lastSaved;
   final Set<String> savedPlanIds = {};
 
   @override
-  Future<Set<String>> obtenerIdsPlanesGuardados() async =>
-      Set<String>.of(savedPlanIds);
+  Future<Map<String, EstadoGuardadoPlan>> obtenerEstadoPlanes(
+    Iterable<PlanEstudioPropuesto> planes,
+  ) async => {
+    for (final plan in planes)
+      if (savedPlanIds.contains(plan.id)) plan.id: EstadoGuardadoPlan.completo,
+  };
 
   @override
   Future<ResultadoGuardadoPlanEstudio> guardar(
     PlanEstudioPropuesto plan,
   ) async {
     calls++;
+    lastSaved = plan;
     savedPlanIds.add(plan.id);
     return ResultadoGuardadoPlanEstudio(
       creadas: plan.sesiones.length,
@@ -1303,6 +1556,7 @@ class _FakeAiHistory implements AiChatHistoryRepository {
   int nextMessageId = 0;
   int nextChatId = 0;
   Future<void> Function(AiChatRole role, String? messageId)? beforeAdd;
+  DateTime Function(AiChatRole role)? messageTime;
   Future<void> Function(String? conversationId)? beforeCreate;
   Future<void> Function(String chatId)? beforeGetMessages;
   final Map<String, AiConversation> conversationsById = {};
@@ -1358,7 +1612,7 @@ class _FakeAiHistory implements AiChatHistoryRepository {
       id: messageId ?? 'message-${nextMessageId++}',
       role: role,
       text: text,
-      createdAt: DateTime(2026, 10, 5),
+      createdAt: messageTime?.call(role) ?? DateTime(2026, 10, 5),
       isError: isError,
     );
     messages.add(message);

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/widgets.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show Supabase;
 
 import '../core/auth/session_controller.dart';
 import '../models/asignatura.dart';
@@ -9,10 +10,14 @@ import '../models/evaluacion.dart';
 import '../models/notificacion_app.dart';
 import '../models/tarea.dart';
 import 'asignaturas_service.dart';
+import 'comunicaciones_estudiantiles_service.dart';
 import 'evaluaciones_service.dart';
 import 'notification_feed_service.dart';
 import 'notification_state_service.dart';
+import 'repositorio_panel_administrativo.dart';
+import 'sincronizacion_ayuda.dart';
 import 'tareas_service.dart';
+import 'translation_service.dart';
 
 class NotificationBadgeService extends ChangeNotifier
     with WidgetsBindingObserver {
@@ -40,11 +45,25 @@ class NotificationBadgeService extends ChangeNotifier
   bool _refreshPending = false;
   String? _watchedUid;
 
-  int _unreadCount = 0;
+  int _academicasSinLeer = 0;
+  int _actividadesAyudaSinLeer = 0;
+  bool _consultandoComunicaciones = false;
+  final _comunicacionesVistas = <String, DateTime>{};
+  bool _comunicacionesCargadas = false;
+  List<NotificacionApp> _comunicaciones = const [];
+  NotificacionApp? _avisoNuevo;
 
-  int get unreadCount => _unreadCount;
+  List<NotificacionApp> get comunicaciones => _comunicaciones;
+  int get actividadesAyudaSinLeer => _actividadesAyudaSinLeer;
+  NotificacionApp? get avisoNuevo => _avisoNuevo;
+  int get unreadCount =>
+      _academicasSinLeer +
+      ComunicacionesEstudiantiles.contarNoLeidas(
+        _comunicaciones,
+        _actividadesAyudaSinLeer,
+      );
 
-  bool get hasUnread => _unreadCount > 0;
+  bool get hasUnread => unreadCount > 0;
 
   void start() {
     if (_started) {
@@ -54,7 +73,8 @@ class NotificationBadgeService extends ChangeNotifier
     _started = true;
 
     WidgetsBinding.instance.addObserver(this);
-    _stateService.addListener(_scheduleRefresh);
+    _stateService.addListener(_alCambiarLectura);
+    TranslationService.instance.addListener(_actualizarComunicaciones);
     SessionController.instance.addListener(_onSessionChanged);
     _onSessionChanged();
   }
@@ -71,7 +91,94 @@ class NotificationBadgeService extends ChangeNotifier
     final user = session.isReady ? _auth.currentUser : null;
     if (_watchedUid == user?.uid) return;
     _watchedUid = user?.uid;
+    SincronizacionAyuda.instance.removeListener(_actualizarComunicaciones);
+    _comunicaciones = const [];
+    _actividadesAyudaSinLeer = 0;
+    _avisoNuevo = null;
+    _comunicacionesCargadas = false;
+    _comunicacionesVistas.clear();
+    _academicasSinLeer = 0;
+    notifyListeners();
+    if (user != null && SessionController.differentiatedSession) {
+      SincronizacionAyuda.instance.addListener(_actualizarComunicaciones);
+      unawaited(_actualizarComunicaciones());
+    }
     _watchUser(user);
+  }
+
+  void _alCambiarLectura() {
+    _scheduleRefresh();
+    SincronizacionAyuda.instance.invalidar();
+  }
+
+  Future<void> _actualizarComunicaciones() async {
+    final session = SessionController.instance;
+    final ticket = session.captureTicket();
+    if (!SessionController.differentiatedSession ||
+        ticket == null ||
+        ticket.uid != _watchedUid ||
+        _consultandoComunicaciones) {
+      return;
+    }
+    _consultandoComunicaciones = true;
+    bool vigente() => session.isCurrentTicket(ticket);
+    try {
+      final rpc = consultaAyudaSupabase(
+        Supabase.instance.client,
+        vigente: vigente,
+      );
+      final resultado = await ComunicacionesEstudiantiles(
+        rpc,
+      ).consultarConConteoAyuda(espanol: TranslationService.instance.isSpanish);
+      final estados = await _stateService.obtenerEstados();
+      if (!vigente()) return;
+      final lista = [
+        for (final aviso in resultado.avisos)
+          if (ComunicacionesEstudiantiles.esAvisoAyuda(aviso))
+            aviso
+          else if (estados[aviso.id]?.ocultada != true)
+            aviso.copyWith(leida: estados[aviso.id]?.leida ?? false),
+      ];
+      NotificacionApp? nuevo;
+      for (final aviso in lista) {
+        final anterior = _comunicacionesVistas[aviso.id];
+        _comunicacionesVistas[aviso.id] = aviso.fechaEvento;
+        if (_comunicacionesCargadas &&
+            !aviso.leida &&
+            (anterior == null || aviso.fechaEvento.isAfter(anterior)) &&
+            (nuevo == null || aviso.fechaEvento.isAfter(nuevo.fechaEvento))) {
+          nuevo = aviso;
+        }
+      }
+      _comunicacionesCargadas = true;
+      if (nuevo == null &&
+          _actividadesAyudaSinLeer == resultado.actividadesAyuda &&
+          _mismasComunicaciones(lista)) {
+        return;
+      }
+      _comunicaciones = List.unmodifiable(lista);
+      _actividadesAyudaSinLeer = resultado.actividadesAyuda;
+      if (nuevo != null) _avisoNuevo = nuevo;
+      notifyListeners();
+    } catch (_) {
+      // Una interrupción mantiene la última lista confirmada.
+    } finally {
+      _consultandoComunicaciones = false;
+    }
+  }
+
+  bool _mismasComunicaciones(List<NotificacionApp> lista) {
+    if (lista.length != _comunicaciones.length) return false;
+    return lista.indexed.every((entrada) {
+      final (indice, actual) = entrada;
+      final anterior = _comunicaciones[indice];
+      return anterior.id == actual.id &&
+          anterior.leida == actual.leida &&
+          anterior.grupo == actual.grupo &&
+          anterior.fechaEvento == actual.fechaEvento &&
+          anterior.titulo == actual.titulo &&
+          anterior.mensaje == actual.mensaje;
+    });
   }
 
   Future<void> refresh() async {
@@ -190,11 +297,11 @@ class NotificationBadgeService extends ChangeNotifier
   void _setUnreadCount(int value) {
     final int limpio = value < 0 ? 0 : value;
 
-    if (_unreadCount == limpio) {
+    if (_academicasSinLeer == limpio) {
       return;
     }
 
-    _unreadCount = limpio;
+    _academicasSinLeer = limpio;
     notifyListeners();
   }
 
@@ -202,7 +309,9 @@ class NotificationBadgeService extends ChangeNotifier
   void dispose() {
     _debounce?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    _stateService.removeListener(_scheduleRefresh);
+    _stateService.removeListener(_alCambiarLectura);
+    TranslationService.instance.removeListener(_actualizarComunicaciones);
+    SincronizacionAyuda.instance.removeListener(_actualizarComunicaciones);
     SessionController.instance.removeListener(_onSessionChanged);
     unawaited(_subjectsSubscription?.cancel());
     _subjectsSubscription = null;

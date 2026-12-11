@@ -8,10 +8,12 @@ class LanguageSelector extends StatefulWidget {
     super.key,
     this.disabled = false,
     this.onLanguageChanged,
+    this.cambiarIdioma,
   });
 
   final bool disabled;
   final VoidCallback? onLanguageChanged;
+  final Future<void> Function(AppLanguage)? cambiarIdioma;
 
   @override
   State<LanguageSelector> createState() => _LanguageSelectorState();
@@ -132,7 +134,13 @@ class _LanguageSelectorState extends State<LanguageSelector>
 
   Future<void> _cambiarIdioma() async {
     try {
-      await _translationService.toggleLanguage();
+      if (widget.cambiarIdioma case final cambiar?) {
+        await cambiar(
+          _translationService.isSpanish ? AppLanguage.en : AppLanguage.es,
+        );
+      } else {
+        await _translationService.toggleLanguage();
+      }
       widget.onLanguageChanged?.call();
     } catch (_) {
       if (mounted) {

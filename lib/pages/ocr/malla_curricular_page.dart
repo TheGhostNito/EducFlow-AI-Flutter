@@ -225,6 +225,8 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   bool _isolationBusy = false;
   MallaUiFailure? _loadFailure;
   MallaUiFailure? _actionFailure;
+  MallaCertificationWriteStatus? _certificationSyncRequired;
+  bool _certificationReloadFailed = false;
   bool _loadVerified = false;
   bool _reviewOnly = false;
   int? _selectedSemester;
@@ -234,13 +236,44 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   final GlobalKey _reviewSectionKey = GlobalKey();
   final GlobalKey _coursesSectionKey = GlobalKey();
   bool _reviewIntroShownForCurrentImport = false;
-  double _headerProgress = 0;
+  final ValueNotifier<double> _headerProgress = ValueNotifier(0);
 
   bool get _es => _translation.isSpanish;
   String _t(String es, String en) => _es ? es : en;
   bool get _backendReady => _loadVerified && _loadFailure == null;
   bool get _curriculumOperationInProgress =>
       _savingCurriculum || _deletingCurriculum;
+  MallaCurricularWriteAccess? get _writeAccess {
+    final service = _service;
+    return service is MallaCurricularWriteAccess
+        ? service as MallaCurricularWriteAccess
+        : null;
+  }
+
+  MallaWritePhase? get _writePhase {
+    final access = _writeAccess;
+    if (access != null) return access.writePhase(_saved?.id ?? '');
+    return switch (_certificationSyncRequired) {
+      MallaCertificationWriteStatus.unverified => MallaWritePhase.unverified,
+      MallaCertificationWriteStatus.uncertain => MallaWritePhase.uncertain,
+      _ => null,
+    };
+  }
+
+  bool get _needsCurriculumRefresh {
+    final review = _savedMultimodalReview;
+    return review != null && (_writeAccess?.requiresRefresh(review) ?? false);
+  }
+
+  bool get _canWriteCurriculum =>
+      _writePhase == null &&
+      !_needsCurriculumRefresh &&
+      !_certificationReloadFailed;
+
+  void _writePhaseChanged() {
+    if (mounted) setState(() {});
+  }
+
   bool get _testingSampleEnabled =>
       DeveloperToolsConfig.enabled && _service.multimodalTestingSampleEnabled;
   bool get _rlsDiagnosticEnabled =>
@@ -290,23 +323,24 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     super.initState();
     _translation.addListener(_languageChanged);
     _scrollController.addListener(_updateHeader);
+    _writeAccess?.writeChanges.addListener(_writePhaseChanged);
     _load();
   }
 
   @override
   void dispose() {
+    _writeAccess?.writeChanges.removeListener(_writePhaseChanged);
     _translation.removeListener(_languageChanged);
+    _scrollController.removeListener(_updateHeader);
     _scrollController.dispose();
+    _headerProgress.dispose();
     super.dispose();
   }
 
   void _updateHeader() {
     // El título grande aún queda bajo el encabezado durante su fundido.
     // Cambiamos de uno a otro con una superficie completamente opaca.
-    final progress = _scrollController.offset >= 24 ? 1.0 : 0.0;
-    if (progress != _headerProgress) {
-      setState(() => _headerProgress = progress);
-    }
+    _headerProgress.value = _scrollController.offset >= 24 ? 1 : 0;
   }
 
   void _languageChanged() {
@@ -359,6 +393,83 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     }
   }
 
+  Future<void> _reloadCertificationReview() async {
+    if (_busy || _canWriteCurriculum) return;
+    setState(() {
+      _busy = true;
+      _certificationReloadFailed = false;
+    });
+    try {
+      final updated = await _service.cargarRevisionMultimodal(
+        expectedMallaId: _saved?.id,
+      );
+      if (!mounted) return;
+      if (updated == null || updated.malla.id != _saved?.id) {
+        throw const FormatException(
+          'La malla que se estaba revisando no está disponible.',
+        );
+      }
+      MallaCertificationSnapshot(updated).verify(updated);
+      final semesters = updated.malla.semestres;
+      setState(() {
+        _savedMultimodalReview = updated;
+        _saved = updated.malla;
+        if (!semesters.contains(_selectedSemester)) {
+          _selectedSemester = semesters.firstOrNull;
+        }
+        if (_certificationSyncRequired ==
+            MallaCertificationWriteStatus.unverified) {
+          _certificationSyncRequired = null;
+        }
+        _actionFailure = null;
+      });
+    } catch (error, stack) {
+      _logFailure('certification_reload', error, stack);
+      if (mounted) setState(() => _certificationReloadFailed = true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _verifyCertificationWrite(
+    MallaCertificationSnapshot expected,
+    MallaImportReview updated,
+  ) {
+    try {
+      expected.verify(updated);
+    } on FormatException catch (error) {
+      throw MallaCertificationWriteException(
+        MallaCertificationWriteStatus.unverified,
+        error,
+      );
+    }
+  }
+
+  bool _handleCertificationWriteFailure(Object error) {
+    if (error is! MallaCertificationWriteException) return false;
+    if (error.status == MallaCertificationWriteStatus.rejected) {
+      final cause = MallaUiFailure.from(error.cause);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _t(
+              'El servidor rechazó el cambio. ${cause.description(true)}',
+              'The server rejected the change. ${cause.description(false)}',
+            ),
+          ),
+        ),
+      );
+    } else {
+      setState(() {
+        if (_writeAccess == null) _certificationSyncRequired = error.status;
+        _certificationReloadFailed = false;
+        _actionFailure = null;
+      });
+      if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    }
+    return true;
+  }
+
   Future<void> _pick() async {
     try {
       final file = await _documents.pickDocument();
@@ -402,6 +513,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     OcrDocumentResult? uploaded;
     var showReviewIntro = false;
     try {
+      if (!mounted) return;
       uploaded = await _documents.upload(file);
       if (!mounted) return;
       setState(
@@ -536,7 +648,9 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   }
 
   Future<void> _showWriteDiagnostic(MallaCurricular malla) async {
-    if (!_writeDiagnosticEnabled || malla.id.isEmpty) return;
+    if (!_canWriteCurriculum || !_writeDiagnosticEnabled || malla.id.isEmpty) {
+      return;
+    }
     await showDialog<void>(
       context: context,
       builder: (_) => MallaWriteDiagnosticDialog(
@@ -735,6 +849,92 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     });
   }
 
+  Future<void> _addMissingPrerequisite(MallaImportReview review) async {
+    String? destino;
+    String? requisito;
+    final seleccion = await showDialog<(String, String)>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, actualizar) => AlertDialog(
+          title: Text(
+            _t('Añadir prerrequisito omitido', 'Add missing prerequisite'),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                decoration: InputDecoration(
+                  labelText: _t('Asignatura', 'Course'),
+                ),
+                items: [
+                  for (final ramo in review.malla.ramos)
+                    DropdownMenuItem(
+                      value: ramo.id,
+                      child: Text(ramo.nombre, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (value) => actualizar(() => destino = value),
+              ),
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                decoration: InputDecoration(
+                  labelText: _t('Requiere', 'Requires'),
+                ),
+                items: [
+                  for (final ramo in review.malla.ramos)
+                    DropdownMenuItem(
+                      value: ramo.id,
+                      child: Text(ramo.nombre, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (value) => actualizar(() => requisito = value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(_t('Cancelar', 'Cancel')),
+            ),
+            FilledButton(
+              onPressed:
+                  destino == null || requisito == null || destino == requisito
+                  ? null
+                  : () => Navigator.pop(context, (destino!, requisito!)),
+              child: Text(_t('Añadir a revisión', 'Add for review')),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || seleccion == null || _integratedReview != review) return;
+    setState(() {
+      for (final existente in review.prerequisites) {
+        if (existente.courseId == seleccion.$1 &&
+            existente.requiresCourseId == seleccion.$2) {
+          if (existente.decision == MallaProposalDecision.rejected) {
+            existente.decision = MallaProposalDecision.pending;
+          }
+          return;
+        }
+      }
+      review.prerequisites.add(
+        MallaPrerequisiteProposal(
+          courseId: seleccion.$1,
+          requiresCourseId: seleccion.$2,
+          evidence: [
+            _t(
+              'Revisado en el documento original',
+              'Checked against the original document',
+            ),
+          ],
+          pendingReasons: const ['relation_direction_uncertain'],
+        ),
+      );
+    });
+  }
+
   Future<void> _editAcademicRequirement(
     MallaAcademicRequirementProposal proposal,
   ) async {
@@ -773,7 +973,12 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
 
   Future<void> _editSaved(RamoMalla ramo) async {
     final saved = _saved;
-    if (saved == null || _busy) return;
+    if (saved == null ||
+        _busy ||
+        !_canWriteCurriculum ||
+        !saved.ramos.contains(ramo)) {
+      return;
+    }
     final result = await showDialog<_RamoEditResult>(
       context: context,
       builder: (_) => _RamoEditDialog(
@@ -787,7 +992,9 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
         sourceEvidence: const [],
       ),
     );
-    if (result == null || !mounted || _saved != saved) return;
+    if (result == null || !mounted || _saved != saved || !_canWriteCurriculum) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       final updated = await _service.editarRamo(
@@ -924,6 +1131,8 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   }
 
   Future<void> _details(RamoMalla ramo) async {
+    final curriculum = _saved;
+    if (curriculum == null) return;
     final persistedReview = _savedMultimodalReview;
     final edit = await showModalBottomSheet<bool>(
       context: context,
@@ -985,16 +1194,21 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                   review: persistedReview,
                   course: ramo,
                   spanish: _es,
-                  onDecidePrerequisite: (prerequisite, decision) async {
-                    final updated = await _decidePersistedPrerequisite(
-                      prerequisite,
-                      decision,
-                    );
-                    if (updated && sheetContext.mounted) {
-                      Navigator.pop(sheetContext);
-                    }
-                    return updated;
-                  },
+                  onDecidePrerequisite: !_canWriteCurriculum
+                      ? null
+                      : (prerequisite, decision) async {
+                          if (!_canWriteCurriculum || _saved != curriculum) {
+                            return false;
+                          }
+                          final updated = await _decidePersistedPrerequisite(
+                            prerequisite,
+                            decision,
+                          );
+                          if (updated && sheetContext.mounted) {
+                            Navigator.pop(sheetContext);
+                          }
+                          return updated;
+                        },
                 ),
               for (final issue in MallaReviewRules.issuesFor(_saved!, ramo))
                 Padding(
@@ -1003,7 +1217,13 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                 ),
               const SizedBox(height: 16),
               OutlinedButton.icon(
-                onPressed: () => Navigator.pop(sheetContext, true),
+                onPressed: _canWriteCurriculum && _saved == curriculum
+                    ? () {
+                        if (_canWriteCurriculum && _saved == curriculum) {
+                          Navigator.pop(sheetContext, true);
+                        }
+                      }
+                    : null,
                 icon: const Icon(Icons.edit_outlined),
                 label: Text(_t('Corregir datos', 'Edit details')),
               ),
@@ -1014,57 +1234,68 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                 label: _t('Estado académico', 'Academic status'),
                 value: _statusLabel(ramo.estado),
                 icon: Ionicons.checkmarkCircleOutline,
-                onTap: () async {
-                  final value = await showProfileOptionSheet<String>(
-                    context: sheetContext,
-                    title: _t('Estado académico', 'Academic status'),
-                    barrierColor: Colors.transparent,
-                    options: [
-                      ProfileOption(
-                        value: 'pendiente',
-                        label: _t('Pendiente', 'Pending'),
-                      ),
-                      ProfileOption(
-                        value: 'en_curso',
-                        label: _t('En curso', 'In progress'),
-                      ),
-                      ProfileOption(
-                        value: 'aprobada',
-                        label: _t('Aprobada', 'Passed'),
-                      ),
-                    ],
-                    selectedValue: ramo.estado,
-                  );
-                  if (!sheetContext.mounted ||
-                      value == null ||
-                      value == ramo.estado) {
-                    return;
-                  }
-                  try {
-                    await _service.cambiarEstado(ramo, value);
-                    if (!mounted) return;
-                    setState(() {});
-                    if (sheetContext.mounted) Navigator.pop(sheetContext);
-                  } catch (error, stack) {
-                    _logFailure('state', error, stack);
-                    if (sheetContext.mounted) {
-                      ScaffoldMessenger.of(sheetContext).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            MallaUiFailure.from(error).description(_es),
-                          ),
-                        ),
-                      );
-                    }
-                  }
-                },
+                onTap: !_canWriteCurriculum
+                    ? null
+                    : () async {
+                        if (!_canWriteCurriculum || _saved != curriculum) {
+                          return;
+                        }
+                        final value = await showProfileOptionSheet<String>(
+                          context: sheetContext,
+                          title: _t('Estado académico', 'Academic status'),
+                          barrierColor: Colors.transparent,
+                          options: [
+                            ProfileOption(
+                              value: 'pendiente',
+                              label: _t('Pendiente', 'Pending'),
+                            ),
+                            ProfileOption(
+                              value: 'en_curso',
+                              label: _t('En curso', 'In progress'),
+                            ),
+                            ProfileOption(
+                              value: 'aprobada',
+                              label: _t('Aprobada', 'Passed'),
+                            ),
+                          ],
+                          selectedValue: ramo.estado,
+                        );
+                        if (!sheetContext.mounted ||
+                            !_canWriteCurriculum ||
+                            _saved != curriculum ||
+                            value == null ||
+                            value == ramo.estado) {
+                          return;
+                        }
+                        try {
+                          await _service.cambiarEstado(
+                            ramo,
+                            value,
+                            malla: curriculum,
+                          );
+                          if (!mounted) return;
+                          setState(() {});
+                          if (sheetContext.mounted) Navigator.pop(sheetContext);
+                        } catch (error, stack) {
+                          _logFailure('state', error, stack);
+                          if (sheetContext.mounted) {
+                            ScaffoldMessenger.of(sheetContext).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  MallaUiFailure.from(error).description(_es),
+                                ),
+                              ),
+                            );
+                          }
+                        }
+                      },
               ),
             ],
           ),
         ),
       ),
     );
-    if (edit == true && mounted) await _editSaved(ramo);
+    if (edit == true && mounted && _saved == curriculum) await _editSaved(ramo);
   }
 
   Future<bool> _decidePersistedPrerequisite(
@@ -1073,6 +1304,8 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   ) async {
     final review = _savedMultimodalReview;
     if (review == null ||
+        !_canWriteCurriculum ||
+        !review.prerequisites.contains(prerequisite) ||
         (decision != MallaProposalDecision.accepted &&
             decision != MallaProposalDecision.rejected)) {
       return false;
@@ -1111,7 +1344,9 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     List<MallaPrerequisiteProposal> prerequisites,
   ) async {
     final review = _savedMultimodalReview;
-    if (review == null || prerequisites.isEmpty) return false;
+    if (review == null || !_canWriteCurriculum || prerequisites.isEmpty) {
+      return false;
+    }
     try {
       final updated = await _service.confirmarRelacionesAgrupadas(
         review: review,
@@ -1147,6 +1382,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   ) async {
     final review = _savedMultimodalReview;
     if (review == null ||
+        !_canWriteCurriculum ||
         certification.decision == MallaProposalDecision.pending ||
         certification.decision == MallaProposalDecision.rejected) {
       return false;
@@ -1180,11 +1416,171 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     } catch (error, stack) {
       _logFailure('certification_group_decision', error, stack);
       if (!mounted) return false;
+      if (_handleCertificationWriteFailure(error)) return false;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(MallaUiFailure.from(error).description(_es))),
       );
       return false;
     }
+  }
+
+  Future<bool> _confirmCertificationStateChange({
+    required MallaCertificationProposal certification,
+    required MallaProposalDecision currentDecision,
+    required MallaProposalDecision decision,
+    bool persisted = false,
+  }) async {
+    if (currentDecision == decision) return false;
+    final discarding = decision == MallaProposalDecision.rejected;
+    final recovering =
+        currentDecision == MallaProposalDecision.rejected &&
+        decision == MallaProposalDecision.accepted;
+    if (!discarding && !recovering) return true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(
+          discarding
+              ? _t('Descartar certificación', 'Discard certification')
+              : _t('Recuperar certificación', 'Recover certification'),
+        ),
+        content: Text(
+          discarding
+              ? persisted
+                    ? _t(
+                        'La certificación «${certification.name}» y sus asignaturas asociadas quedarán marcadas como descartadas. La certificación y sus asociaciones se conservarán.',
+                        'The certification “${certification.name}” and its associated courses will be marked as discarded. The certification and its associations will be kept.',
+                      )
+                    : _t(
+                        'La certificación «${certification.name}» quedará marcada como descartada. Seleccionar o deseleccionar asignaturas nunca realiza esta acción.',
+                        'The certification “${certification.name}” will be marked as discarded. Selecting or deselecting courses never performs this action.',
+                      )
+              : _t(
+                  'Se recuperará la certificación «${certification.name}». Sus asignaturas conservarán su estado. Podrás confirmar las descartadas una por una desde su menú.',
+                  'The certification “${certification.name}” will be recovered. Its courses will keep their current status. You can confirm discarded courses one at a time from their menu.',
+                ),
+        ),
+        actions: [
+          TextButton(
+            key: Key(
+              discarding
+                  ? 'malla-certification-discard-cancel'
+                  : 'malla-certification-recover-cancel',
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(_t('Cancelar', 'Cancel')),
+          ),
+          FilledButton(
+            key: Key(
+              discarding
+                  ? 'malla-certification-discard-confirm'
+                  : 'malla-certification-recover-confirm',
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(
+              discarding
+                  ? _t('Descartar certificación', 'Discard certification')
+                  : _t('Recuperar certificación', 'Recover certification'),
+            ),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  Future<bool> _decidePersistedCertification(
+    MallaCertificationProposal certification,
+    MallaProposalDecision decision,
+  ) async {
+    final review = _savedMultimodalReview;
+    if (review == null ||
+        !_canWriteCurriculum ||
+        !review.certifications.contains(certification) ||
+        (decision != MallaProposalDecision.accepted &&
+            decision != MallaProposalDecision.rejected)) {
+      return false;
+    }
+    final currentDecision = certification.decision;
+    if (!await _confirmCertificationStateChange(
+          certification: certification,
+          currentDecision: currentDecision,
+          decision: decision,
+          persisted: true,
+        ) ||
+        !mounted ||
+        !_canWriteCurriculum ||
+        _savedMultimodalReview != review) {
+      return false;
+    }
+    try {
+      final expected = MallaCertificationSnapshot(review)
+        ..expectCertification(certification.id, decision);
+      final updated = await _service.decidirCertificacion(
+        mallaId: review.malla.id,
+        certificationId: certification.id,
+        decision: decision,
+        review: review,
+      );
+      if (!mounted) return false;
+      if (_writeAccess == null) _verifyCertificationWrite(expected, updated);
+      setState(() {
+        _savedMultimodalReview = updated;
+        _saved = updated.malla;
+        _actionFailure = null;
+      });
+      showAppStatusSnackBar(
+        context,
+        message: decision == MallaProposalDecision.rejected
+            ? _t('Certificación descartada.', 'Certification discarded.')
+            : currentDecision == MallaProposalDecision.rejected
+            ? _t(
+                certification.memberships.isEmpty
+                    ? 'Certificación recuperada.'
+                    : 'Certificación recuperada. Revisa sus asignaturas antes de confirmarlas.',
+                certification.memberships.isEmpty ? 'Certification recovered.' : 'Certification recovered. Review its courses before confirming them.',
+              )
+            : _t(
+                certification.memberships.isEmpty
+                    ? 'Certificación confirmada.'
+                    : 'Certificación confirmada. Sus asignaturas siguen pendientes de selección.',
+                certification.memberships.isEmpty ? 'Certification confirmed.' : 'Certification confirmed. Its courses are still awaiting selection.',
+              ),
+      );
+      return true;
+    } catch (error, stack) {
+      _logFailure('certification_decision', error, stack);
+      if (!mounted) return false;
+      if (_handleCertificationWriteFailure(error)) return false;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(MallaUiFailure.from(error).description(_es))),
+      );
+      return false;
+    }
+  }
+
+  Future<void> _decideImportedCertification(
+    MallaCertificationProposal certification,
+    MallaProposalDecision decision,
+  ) async {
+    final review = _integratedReview;
+    if (review == null ||
+        !review.certifications.contains(certification) ||
+        (decision == MallaProposalDecision.accepted &&
+            !certification.evidence.any((item) => item.trim().isNotEmpty))) {
+      return;
+    }
+    if (!await _confirmCertificationStateChange(
+          certification: certification,
+          currentDecision: certification.decision,
+          decision: decision,
+        ) ||
+        !mounted ||
+        _integratedReview != review) {
+      return;
+    }
+    setState(() => certification.decision = decision);
   }
 
   Future<bool> _decidePersistedMembership(
@@ -1194,18 +1590,27 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   ) async {
     final review = _savedMultimodalReview;
     if (review == null ||
+        !_canWriteCurriculum ||
+        !review.certifications.contains(certification) ||
+        !certification.memberships.contains(membership) ||
+        (decision == MallaProposalDecision.accepted &&
+            certification.decision != MallaProposalDecision.accepted) ||
         (decision != MallaProposalDecision.accepted &&
             decision != MallaProposalDecision.rejected)) {
       return false;
     }
     try {
+      final expected = MallaCertificationSnapshot(review)
+        ..expectMembership(certification.id, membership.courseId, decision);
       final updated = await _service.decidirMembresiaCertificacion(
         mallaId: review.malla.id,
         certificationId: certification.id,
         courseId: membership.courseId,
         decision: decision,
+        review: review,
       );
       if (!mounted) return false;
+      if (_writeAccess == null) _verifyCertificationWrite(expected, updated);
       setState(() {
         _savedMultimodalReview = updated;
         _saved = updated.malla;
@@ -1227,6 +1632,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     } catch (error, stack) {
       _logFailure('membership_decision', error, stack);
       if (!mounted) return false;
+      if (_handleCertificationWriteFailure(error)) return false;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(MallaUiFailure.from(error).description(_es))),
       );
@@ -1240,6 +1646,8 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   ) async {
     final review = _savedMultimodalReview;
     if (review == null ||
+        !_canWriteCurriculum ||
+        !review.academicRequirements.contains(proposal) ||
         (decision != MallaProposalDecision.accepted &&
             decision != MallaProposalDecision.rejected)) {
       return false;
@@ -1286,6 +1694,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
   ) async {
     final review = _savedMultimodalReview;
     if (review == null ||
+        !_canWriteCurriculum ||
         _busy ||
         !review.academicRequirements.contains(proposal)) {
       return;
@@ -1302,7 +1711,12 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
             : review.courseName(requirement.targetCourseId!),
       ),
     );
-    if (result == null || !mounted || _savedMultimodalReview != review) return;
+    if (result == null ||
+        !mounted ||
+        _savedMultimodalReview != review ||
+        !_canWriteCurriculum) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       final updated = await _service.editarRequisitoAcademico(
@@ -1342,6 +1756,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     final saved = _saved;
     if (saved == null ||
         saved.id.isEmpty ||
+        !_canWriteCurriculum ||
         _busy ||
         !_service.multimodalPersistenceEnabled) {
       return;
@@ -1374,7 +1789,12 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted || _saved?.id != saved.id) return;
+    if (confirmed != true ||
+        !mounted ||
+        _saved != saved ||
+        !_canWriteCurriculum) {
+      return;
+    }
     setState(() {
       _busy = true;
       _deletingCurriculum = true;
@@ -1384,7 +1804,12 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     Future<void>? minimumVisibility;
     try {
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted || !_deletingCurriculum || _saved?.id != saved.id) return;
+      if (!mounted ||
+          !_deletingCurriculum ||
+          _saved != saved ||
+          !_canWriteCurriculum) {
+        return;
+      }
       minimumVisibility = Future<void>.delayed(
         _minimumDeletionIndicatorDuration,
       );
@@ -1501,6 +1926,56 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                                 const SizedBox(height: 14),
                                 _failurePanel(theme, _actionFailure!),
                               ],
+                              if (!_canWriteCurriculum && malla != null)
+                                Column(
+                                  key: const Key(
+                                    'malla-certification-sync-required',
+                                  ),
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Text(switch (_writePhase) {
+                                      MallaWritePhase.running => _t(
+                                        'Hay un cambio en curso. Puedes consultar la malla.',
+                                        'A change is in progress. You can view the curriculum.',
+                                      ),
+                                      MallaWritePhase.unverified => _t(
+                                        'El servidor recibió el cambio, pero la malla mostrada aún no verifica el resultado esperado. Puedes consultarla y volver a recargar. Las modificaciones siguen bloqueadas.',
+                                        'The server acknowledged the change, but the displayed curriculum does not yet verify the expected result. You can view it and reload again. Editing is paused.',
+                                      ),
+                                      MallaWritePhase.uncertain => _t(
+                                        'El cambio pudo haberse guardado o seguir en curso. Puedes recargar para consultar la malla. La edición sigue bloqueada porque no se pudo confirmar el resultado.',
+                                        'The change may have been saved or still be in progress. You can reload to view the curriculum. Editing remains locked because the outcome could not be confirmed.',
+                                      ),
+                                      null => _t(
+                                        'Recarga la malla para editar con la información actualizada.',
+                                        'Reload the curriculum to edit the latest information.',
+                                      ),
+                                    }),
+                                    if (_certificationReloadFailed)
+                                      Text(
+                                        _t(
+                                          'La recarga no pudo verificar la malla. La edición sigue en pausa.',
+                                          'The reload could not verify the curriculum. Editing is still paused.',
+                                        ),
+                                      ),
+                                    const SizedBox(height: 12),
+                                    FilledButton(
+                                      key: const Key(
+                                        'malla-certification-reload',
+                                      ),
+                                      onPressed: _busy
+                                          ? null
+                                          : _reloadCertificationReview,
+                                      child: Text(
+                                        _t(
+                                          'Recargar malla',
+                                          'Reload curriculum',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               if (malla != null) _mallaSection(theme, malla),
                             ],
                           ),
@@ -1514,12 +1989,17 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                 top: 0,
                 left: 0,
                 right: 0,
-                child: AppScrollHeader(
-                  progress: _headerProgress,
-                  opaqueBackground: true,
-                  title: _t('Malla curricular', 'Curriculum'),
-                  leading: _compactBackButton(
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _headerProgress,
+                  child: _compactBackButton(
                     theme.brightness == Brightness.dark,
+                  ),
+                  builder: (context, progress, backButton) => AppScrollHeader(
+                    progress: progress,
+                    opaqueBackground: true,
+                    passThroughBackground: true,
+                    title: _t('Malla curricular', 'Curriculum'),
+                    leading: backButton,
                   ),
                 ),
               ),
@@ -1602,7 +2082,7 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
     required String label,
     required String value,
     required IconData icon,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
     Key? key,
   }) {
     final dark = theme.brightness == Brightness.dark;
@@ -1710,9 +2190,13 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                 ),
               ),
               const SizedBox(height: 5),
-              Opacity(
-                key: const Key('malla-large-title-visibility'),
-                opacity: _headerProgress == 0 ? 1 : 0,
+              ValueListenableBuilder<double>(
+                valueListenable: _headerProgress,
+                builder: (context, progress, title) => Opacity(
+                  key: const Key('malla-large-title-visibility'),
+                  opacity: progress == 0 ? 1 : 0,
+                  child: title,
+                ),
                 child: Text(
                   _t('Malla curricular', 'Curriculum'),
                   key: const Key('malla-large-title'),
@@ -2239,7 +2723,9 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                   const SizedBox(height: 8),
                   OutlinedButton.icon(
                     key: const Key('malla-write-diagnostic-access'),
-                    onPressed: () => _showWriteDiagnostic(malla),
+                    onPressed: _canWriteCurriculum
+                        ? () => _showWriteDiagnostic(malla)
+                        : null,
                     icon: const Icon(Icons.rule_outlined),
                     label: Text(
                       _t(
@@ -2368,10 +2854,22 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
               onConfirmPrerequisiteGroup: (proposals) => setState(
                 () => integrated.acceptSuggestedPrerequisites(proposals),
               ),
-              onMembershipDecision: (proposal, decision) =>
-                  setState(() => proposal.decision = decision),
-              onCertificationDecision: (proposal, decision) =>
-                  setState(() => proposal.decision = decision),
+              onMembershipDecision: (proposal, decision) => setState(() {
+                if (decision != MallaProposalDecision.accepted) {
+                  proposal.decision = decision;
+                  return;
+                }
+                for (final certification in integrated.certifications) {
+                  if (certification.memberships.contains(proposal)) {
+                    integrated.acceptCertificationMembership(
+                      certification,
+                      proposal,
+                    );
+                    return;
+                  }
+                }
+              }),
+              onCertificationDecision: _decideImportedCertification,
               onConfirmCertificationGroup: (certification, memberships) =>
                   setState(
                     () => integrated.acceptCertificationSelection(
@@ -2390,6 +2888,16 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
               },
             ),
           ),
+          if (_file != null && integrated.malla.ramos.length >= 2)
+            OutlinedButton.icon(
+              onPressed: _busy
+                  ? null
+                  : () => _addMissingPrerequisite(integrated),
+              icon: const Icon(Icons.add),
+              label: Text(
+                _t('Añadir prerrequisito omitido', 'Add missing prerequisite'),
+              ),
+            ),
           const SizedBox(height: 17),
         ],
         if (persisted != null) ...[
@@ -2410,9 +2918,11 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                     spanish: _es,
                     includeCertifications: false,
                     showHeader: false,
+                    readOnly: !_canWriteCurriculum,
                     onConfirmPrerequisites: _confirmPersistedPrerequisiteGroup,
                     onDecidePrerequisite: _decidePersistedPrerequisite,
                     onConfirmCertification: _confirmPersistedCertificationGroup,
+                    onDecideCertification: _decidePersistedCertification,
                     onDecideMembership: _decidePersistedMembership,
                   ),
                 ),
@@ -2427,9 +2937,11 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                     spanish: _es,
                     includePrerequisites: false,
                     showHeader: false,
+                    readOnly: !_canWriteCurriculum,
                     onConfirmPrerequisites: _confirmPersistedPrerequisiteGroup,
                     onDecidePrerequisite: _decidePersistedPrerequisite,
                     onConfirmCertification: _confirmPersistedCertificationGroup,
+                    onDecideCertification: _decidePersistedCertification,
                     onDecideMembership: _decidePersistedMembership,
                   ),
                 ),
@@ -2442,8 +2954,12 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
                   child: MallaAcademicRequirementsSection(
                     review: persisted,
                     spanish: _es,
-                    onDecideRequirement: _decidePersistedAcademicRequirement,
-                    onEditRequirement: _editPersistedAcademicRequirement,
+                    onDecideRequirement: _canWriteCurriculum
+                        ? _decidePersistedAcademicRequirement
+                        : null,
+                    onEditRequirement: _canWriteCurriculum
+                        ? _editPersistedAcademicRequirement
+                        : null,
                   ),
                 ),
               ],
@@ -2696,7 +3212,9 @@ class _MallaCurricularPageState extends State<MallaCurricularPage> {
             alignment: Alignment.center,
             child: OutlinedButton.icon(
               key: const Key('malla-delete-saved'),
-              onPressed: _busy ? null : _deleteSavedCurriculum,
+              onPressed: _busy || !_canWriteCurriculum
+                  ? null
+                  : _deleteSavedCurriculum,
               style: OutlinedButton.styleFrom(
                 foregroundColor: theme.colorScheme.error,
                 side: BorderSide(
@@ -3299,7 +3817,6 @@ class _RamoEditDialogState extends State<_RamoEditDialog> {
           autofocus: autofocus,
           keyboardType: keyboardType,
           onChanged: onChanged,
-          onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
           decoration: InputDecoration(
             filled: true,
             fillColor: dark ? const Color(0xFF202631) : const Color(0xFFFAFBFC),

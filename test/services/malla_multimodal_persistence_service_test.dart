@@ -33,6 +33,345 @@ class _FakeRpc implements MallaMultimodalRpcClient {
 void main() {
   const codec = MallaMultimodalPersistenceCodec();
 
+  test(
+    'una lectura anterior al commit no habilita una escritura en vuelo',
+    () async {
+      final coordinator = MallaWriteCoordinator();
+      final ack = Completer<Map<String, dynamic>>();
+      final draft = _review(mallaId: 'saved-id');
+      final certification = draft.certifications.single;
+      final before = _response(codec.encode(draft));
+      final after = _response(codec.encode(draft));
+      final discarded = (after['certifications'] as List).single as Map;
+      discarded['decision'] = 'rejected';
+      for (final membership in discarded['memberships'] as List) {
+        (membership as Map)['decision'] = 'rejected';
+      }
+      var committed = false;
+      final rpc = _FakeRpc(
+        (function, _) async => function == 'gestionar_revision_malla_multimodal'
+            ? ack.future
+            : (committed ? after : before),
+      );
+      final first = _repository(rpc, coordinator: coordinator);
+      final pending = first.decideCertification(
+        mallaId: 'saved-id',
+        certificationId: certification.id,
+        decision: MallaProposalDecision.rejected,
+      );
+      final reopened = _repository(rpc, coordinator: coordinator);
+      final earlyRead = (await reopened.load())!;
+      expect(
+        earlyRead.certifications.single.decision,
+        MallaProposalDecision.accepted,
+      );
+      expect(reopened.writePhase('saved-id'), MallaWritePhase.running);
+      await expectLater(reopened.deleteConfirmed('saved-id'), throwsStateError);
+      committed = true;
+      ack.complete({'malla_id': 'saved-id'});
+      expect(
+        (await pending).certifications.single.decision,
+        MallaProposalDecision.rejected,
+      );
+      expect(reopened.writePhase('saved-id'), isNull);
+      expect(reopened.requiresRefresh(earlyRead), isTrue);
+      expect(reopened.requiresRefresh((await reopened.load())!), isFalse);
+      expect(
+        rpc.calls.where(
+          (call) => call.function == 'gestionar_revision_malla_multimodal',
+        ),
+        hasLength(1),
+      );
+    },
+  );
+
+  test('el fallo de transporte conserva el bloqueo aun si el cambio se aplica tarde', () async {
+    final coordinator = MallaWriteCoordinator();
+    final remoteCommit = Completer<void>();
+    final draft = _review(mallaId: 'saved-id');
+    final certification = draft.certifications.single;
+    final before = _response(codec.encode(draft));
+    final after = _response(codec.encode(draft));
+    final discarded = (after['certifications'] as List).single as Map;
+    discarded['decision'] = 'rejected';
+    for (final membership in discarded['memberships'] as List) {
+      (membership as Map)['decision'] = 'rejected';
+    }
+    var committed = false;
+    final server = remoteCommit.future.then((_) {
+      committed = true;
+    });
+    final rpc = _FakeRpc((function, _) async {
+      if (function == 'gestionar_revision_malla_multimodal') {
+        throw TimeoutException('respuesta del transporte');
+      }
+      return committed ? after : before;
+    });
+    await expectLater(
+      _repository(rpc, coordinator: coordinator).decideCertification(
+        mallaId: 'saved-id',
+        certificationId: certification.id,
+        decision: MallaProposalDecision.rejected,
+      ),
+      throwsA(
+        isA<MallaCertificationWriteException>().having(
+          (error) => error.status,
+          'estado',
+          MallaCertificationWriteStatus.uncertain,
+        ),
+      ),
+    );
+    final reopened = _repository(rpc, coordinator: coordinator);
+    expect(
+      (await reopened.load())!.certifications.single.decision,
+      MallaProposalDecision.accepted,
+    );
+    expect(reopened.writePhase('saved-id'), MallaWritePhase.uncertain);
+    await expectLater(
+      reopened.runCurriculumWrite(
+        'firebase-user',
+        'saved-id',
+        () async => fail('No debe escribir desde la ficha de asignatura'),
+      ),
+      throwsStateError,
+    );
+    remoteCommit.complete();
+    await server;
+    expect(
+      (await reopened.load())!.certifications.single.decision,
+      MallaProposalDecision.rejected,
+    );
+    expect(reopened.writePhase('saved-id'), MallaWritePhase.uncertain);
+    await expectLater(reopened.deleteConfirmed('saved-id'), throwsStateError);
+    expect(
+      await reopened.runCurriculumWrite(
+        'firebase-user',
+        'otra-malla',
+        () async => true,
+      ),
+      isTrue,
+    );
+    final otherUser = _repository(
+      rpc,
+      coordinator: coordinator,
+      uidProvider: () => 'otra-cuenta',
+    );
+    expect(otherUser.writePhase('saved-id'), isNull);
+    expect(
+      await otherUser.runCurriculumWrite(
+        'otra-cuenta',
+        'saved-id',
+        () async => true,
+      ),
+      isTrue,
+    );
+    expect(
+      rpc.calls.where(
+        (call) => call.function == 'gestionar_revision_malla_multimodal',
+      ),
+      hasLength(1),
+    );
+  });
+
+  test('encadena certificación, prerrequisito y otras ediciones con lecturas vigentes', () async {
+    final remote = _response(codec.encode(_review(mallaId: 'saved-id')));
+    final certification = (remote['certifications'] as List).single as Map;
+    final prerequisites = remote['prerequisites'] as List;
+    final requirement = (remote['academic_requirements'] as List).single as Map;
+    final rpc = _FakeRpc((function, params) async {
+      if (function == 'obtener_malla_multimodal') return remote;
+      expect(function, 'gestionar_revision_malla_multimodal');
+      final changes = params['p_cambios'] as Map;
+      for (final item in changes['certifications'] as List) {
+        certification['decision'] = item['decision'];
+        if (item['decision'] == 'rejected') {
+          for (final membership in certification['memberships'] as List) {
+            membership['decision'] = 'rejected';
+          }
+        }
+      }
+      for (final item in changes['prerequisites'] as List) {
+        final row = prerequisites.singleWhere(
+          (value) =>
+              value['course_id'] == item['course_id'] &&
+              value['requires_course_id'] == item['requires_course_id'],
+        );
+        row['decision'] = item['decision'];
+      }
+      for (final item in changes['academic_requirements'] as List) {
+        requirement['decision'] = item['decision'];
+      }
+      return {'malla_id': 'saved-id'};
+    });
+    final repository = _repository(rpc);
+    var review = (await repository.load())!;
+    review = await repository.decideCertification(
+      mallaId: review.malla.id,
+      certificationId: review.certifications.single.id,
+      decision: MallaProposalDecision.accepted,
+      review: review,
+    );
+    final prerequisite = review.prerequisites.first;
+    review = await repository.decidePrerequisite(
+      mallaId: review.malla.id,
+      courseId: prerequisite.courseId,
+      requiresCourseId: prerequisite.requiresCourseId,
+      decision: MallaProposalDecision.accepted,
+    );
+    expect(repository.requiresRefresh(review), isFalse);
+    final academic = review.academicRequirements.single.requirement;
+    review = await repository.decideAcademicRequirement(
+      mallaId: review.malla.id,
+      requirementId: academic.id,
+      type: academic.type,
+      decision: MallaProposalDecision.rejected,
+    );
+    expect(repository.requiresRefresh(review), isFalse);
+    review = await repository.decideCertification(
+      mallaId: review.malla.id,
+      certificationId: review.certifications.single.id,
+      decision: MallaProposalDecision.rejected,
+      review: review,
+    );
+    expect(repository.requiresRefresh(review), isFalse);
+    expect(rpc.calls.map((call) => call.function), [
+      'obtener_malla_multimodal',
+      for (var i = 0; i < 4; i++) ...[
+        'gestionar_revision_malla_multimodal',
+        'obtener_malla_multimodal',
+      ],
+    ]);
+  });
+
+  test('una escritura reconocida solo se reconcilia con una lectura válida posterior', () async {
+    final coordinator = MallaWriteCoordinator();
+    final draft = _review(mallaId: 'saved-id');
+    final certification = draft.certifications.single;
+    final valid = _response(codec.encode(draft));
+    var readCount = 0;
+    final rpc = _FakeRpc((function, _) async {
+      if (function == 'gestionar_revision_malla_multimodal') {
+        return {'malla_id': 'saved-id'};
+      }
+      readCount++;
+      if (readCount == 1) throw TimeoutException('lectura');
+      if (readCount == 2) return {...valid, 'certifications': []};
+      if (readCount == 3) return {...valid, 'courses': 'inválido'};
+      if (readCount == 4) return {...valid, 'id': 'otra-malla'};
+      return valid;
+    });
+    await expectLater(
+      _repository(rpc, coordinator: coordinator).decideCertification(
+        mallaId: 'saved-id',
+        certificationId: certification.id,
+        decision: MallaProposalDecision.accepted,
+      ),
+      throwsA(
+        isA<MallaCertificationWriteException>().having(
+          (error) => error.status,
+          'estado',
+          MallaCertificationWriteStatus.unverified,
+        ),
+      ),
+    );
+    final reopened = _repository(rpc, coordinator: coordinator);
+    for (var i = 0; i < 3; i++) {
+      await expectLater(
+        reopened.load(expectedMallaId: 'saved-id'),
+        throwsFormatException,
+      );
+      expect(reopened.writePhase('saved-id'), MallaWritePhase.unverified);
+    }
+    final updated = (await reopened.load())!;
+    expect(
+      updated.certifications.single.decision,
+      MallaProposalDecision.accepted,
+    );
+    expect(reopened.writePhase('saved-id'), isNull);
+    expect(reopened.requiresRefresh(updated), isFalse);
+    expect(
+      rpc.calls.where(
+        (call) => call.function == 'gestionar_revision_malla_multimodal',
+      ),
+      hasLength(1),
+    );
+  });
+
+  for (final grouped in [false, true]) {
+    test(
+      'repetir una discrepancia de ${grouped ? 'lote' : 'asociación'} mantiene el bloqueo',
+      () async {
+        final draft = _review(mallaId: 'saved-id');
+        final certification = draft.certifications.single
+          ..decision = MallaProposalDecision.accepted;
+        for (final membership in certification.memberships) {
+          membership.decision = MallaProposalDecision.suggested;
+        }
+        final response = _response(codec.encode(draft));
+        final stored = (response['certifications'] as List).single as Map;
+        final memberships = stored['memberships'] as List;
+        (memberships[0] as Map)['decision'] = 'accepted';
+        (memberships[1] as Map)['decision'] = 'accepted';
+        final rpc = _FakeRpc(
+          (function, _) async =>
+              function == 'gestionar_revision_malla_multimodal'
+              ? {'malla_id': 'saved-id'}
+              : response,
+        );
+        final repository = _repository(rpc);
+        final pending = grouped
+            ? repository.confirmRelationshipBatch(
+                review: draft,
+                certifications: [
+                  MallaCertificationBatchSelection(
+                    certification: certification,
+                    memberships: [certification.memberships.first],
+                  ),
+                ],
+              )
+            : repository.decideMembership(
+                mallaId: draft.malla.id,
+                certificationId: certification.id,
+                courseId: certification.memberships.first.courseId,
+                decision: MallaProposalDecision.accepted,
+                review: draft,
+              );
+        await expectLater(
+          pending,
+          throwsA(
+            isA<MallaCertificationWriteException>().having(
+              (error) => error.status,
+              'estado',
+              MallaCertificationWriteStatus.unverified,
+            ),
+          ),
+        );
+        final reread = (await repository.load())!;
+        expect(
+          reread.certifications.single.memberships.last.decision,
+          MallaProposalDecision.accepted,
+        );
+        expect(
+          repository.writePhase(draft.malla.id),
+          MallaWritePhase.unverified,
+        );
+        await expectLater(
+          repository.deleteConfirmed(draft.malla.id),
+          throwsStateError,
+        );
+        (memberships[1] as Map)['decision'] = 'suggested';
+        await repository.load();
+        expect(repository.writePhase(draft.malla.id), isNull);
+        expect(rpc.calls.map((call) => call.function), [
+          'gestionar_revision_malla_multimodal',
+          'obtener_malla_multimodal',
+          'obtener_malla_multimodal',
+          'obtener_malla_multimodal',
+        ]);
+      },
+    );
+  }
+
   test('serializa bimestres, decisiones y pendientes sin confirmarlos', () {
     final payload = codec.encode(
       _review(periodType: 'bimester', periodCount: 8),
@@ -495,7 +834,7 @@ void main() {
       });
       final repository = _repository(rpc);
 
-      await repository.confirmRelationshipBatch(
+      final updated = await repository.confirmRelationshipBatch(
         review: review,
         prerequisites: [selected],
       );
@@ -505,10 +844,12 @@ void main() {
               as List);
       expect(sent, hasLength(1));
       expect((sent.single as Map)['course_id'], selected.courseId);
+      expect(repository.requiresRefresh(review), isTrue);
+      expect(repository.requiresRefresh(updated), isFalse);
       await expectLater(
         repository.confirmRelationshipBatch(
-          review: review,
-          prerequisites: [review.prerequisites.last],
+          review: updated,
+          prerequisites: [updated.prerequisites.last],
         ),
         throwsArgumentError,
       );
@@ -574,6 +915,238 @@ void main() {
       ]);
     },
   );
+
+  test(
+    'rechaza una confirmación que hace desaparecer la certificación',
+    () async {
+      final review = _review(mallaId: 'saved-id');
+      final certification = review.certifications.single;
+      final selected = certification.memberships.last
+        ..decision = MallaProposalDecision.suggested;
+      final response = _response(codec.encode(review));
+      response['certifications'] = <dynamic>[];
+      final rpc = _FakeRpc((function, _) async {
+        if (function == 'gestionar_revision_malla_multimodal') {
+          return {'malla_id': 'saved-id'};
+        }
+        return response;
+      });
+
+      await expectLater(
+        _repository(rpc).confirmRelationshipBatch(
+          review: review,
+          certifications: [
+            MallaCertificationBatchSelection(
+              certification: certification,
+              memberships: [selected],
+            ),
+          ],
+        ),
+        throwsA(
+          isA<MallaCertificationWriteException>().having(
+            (error) => error.status,
+            'status',
+            MallaCertificationWriteStatus.unverified,
+          ),
+        ),
+      );
+      expect(
+        rpc.calls.map((call) => call.function),
+        isNot(contains('eliminar_malla_curricular_confirmada')),
+      );
+    },
+  );
+
+  test('detecta un cambio de origen indeterminado en una asociación no seleccionada', () async {
+    final review = _review(mallaId: 'saved-id');
+    final certification = review.certifications.single;
+    final selected = certification.memberships.last
+      ..decision = MallaProposalDecision.suggested;
+    final response = _response(codec.encode(review));
+    final storedCertification =
+        (response['certifications'] as List).single as Map;
+    storedCertification['decision'] = 'accepted';
+    final memberships = storedCertification['memberships'] as List;
+    (memberships.first as Map)['decision'] = 'rejected';
+    (memberships.last as Map)
+      ..['decision'] = 'accepted'
+      ..['pending_reasons'] = <String>[];
+    final rpc = _FakeRpc((function, _) async {
+      if (function == 'gestionar_revision_malla_multimodal') {
+        return {'malla_id': 'saved-id'};
+      }
+      return response;
+    });
+
+    await expectLater(
+      _repository(rpc).confirmRelationshipBatch(
+        review: review,
+        certifications: [
+          MallaCertificationBatchSelection(
+            certification: certification,
+            memberships: [selected],
+          ),
+        ],
+      ),
+      throwsA(
+        isA<MallaCertificationWriteException>().having(
+          (error) => error.status,
+          'status',
+          MallaCertificationWriteStatus.unverified,
+        ),
+      ),
+    );
+    expect(rpc.calls.map((call) => call.function), [
+      'gestionar_revision_malla_multimodal',
+      'obtener_malla_multimodal',
+    ]);
+  });
+
+  for (final initialDecision in const [
+    MallaProposalDecision.pending,
+    MallaProposalDecision.rejected,
+  ]) {
+    test(
+      'acepta certificación ${initialDecision.name} sin confirmar membresías',
+      () async {
+        final review = _review(mallaId: 'saved-id');
+        final certification = review.certifications.single
+          ..decision = initialDecision;
+        certification.memberships.last.decision =
+            MallaProposalDecision.suggested;
+        final response = _response(codec.encode(review));
+        final storedCertification =
+            (response['certifications'] as List).single as Map;
+        storedCertification['decision'] = 'accepted';
+        storedCertification['pending_reasons'] = <String>[];
+        final rpc = _FakeRpc((function, params) async {
+          if (function == 'gestionar_revision_malla_multimodal') {
+            final changes = params['p_cambios'] as Map;
+            expect(changes['certifications'], [
+              {'id': 'cert_1', 'decision': 'accepted'},
+            ]);
+            expect(changes['memberships'], isEmpty);
+            return {'malla_id': 'saved-id'};
+          }
+          return response;
+        });
+
+        final saved = await _repository(rpc).decideCertification(
+          mallaId: 'saved-id',
+          certificationId: 'cert_1',
+          decision: MallaProposalDecision.accepted,
+        );
+
+        expect(
+          saved.certifications.single.decision,
+          MallaProposalDecision.accepted,
+        );
+        expect(
+          saved.certifications.single.memberships.last.decision,
+          MallaProposalDecision.suggested,
+        );
+      },
+    );
+  }
+
+  test('detecta un estado distinto del solicitado después de una escritura reconocida', () async {
+    final response = _response(codec.encode(_review(mallaId: 'saved-id')));
+    final storedCertification =
+        (response['certifications'] as List).single as Map;
+    storedCertification['decision'] = 'rejected';
+    final rpc = _FakeRpc((function, _) async {
+      if (function == 'gestionar_revision_malla_multimodal') {
+        return {'malla_id': 'saved-id'};
+      }
+      return response;
+    });
+
+    await expectLater(
+      _repository(rpc).decideCertification(
+        mallaId: 'saved-id',
+        certificationId: 'cert_1',
+        decision: MallaProposalDecision.accepted,
+      ),
+      throwsA(
+        isA<MallaCertificationWriteException>().having(
+          (error) => error.status,
+          'status',
+          MallaCertificationWriteStatus.unverified,
+        ),
+      ),
+    );
+  });
+
+  for (final status in MallaCertificationWriteStatus.values) {
+    test('clasifica resultado de escritura: ${status.name}', () async {
+      final rpc = _FakeRpc((function, _) async {
+        if (function == 'obtener_malla_multimodal') {
+          throw TimeoutException('lectura');
+        }
+        return switch (status) {
+          MallaCertificationWriteStatus.rejected =>
+            throw const PostgrestException(message: 'denegado', code: '42501'),
+          MallaCertificationWriteStatus.unverified => {'malla_id': 'saved-id'},
+          MallaCertificationWriteStatus.uncertain => throw TimeoutException(
+            'escritura',
+          ),
+        };
+      });
+      await expectLater(
+        _repository(rpc).decideCertification(
+          mallaId: 'saved-id',
+          certificationId: 'cert_1',
+          decision: MallaProposalDecision.accepted,
+        ),
+        throwsA(
+          isA<MallaCertificationWriteException>().having(
+            (error) => error.status,
+            'status',
+            status,
+          ),
+        ),
+      );
+      expect(rpc.calls.map((call) => call.function), [
+        'gestionar_revision_malla_multimodal',
+        if (status == MallaCertificationWriteStatus.unverified)
+          'obtener_malla_multimodal',
+      ]);
+    });
+  }
+
+  test('descarta certificación sin invocar eliminación', () async {
+    final response = _response(codec.encode(_review(mallaId: 'saved-id')));
+    final storedCertification =
+        (response['certifications'] as List).single as Map;
+    storedCertification['decision'] = 'rejected';
+    for (final membership in storedCertification['memberships'] as List) {
+      (membership as Map)['decision'] = 'rejected';
+    }
+    final rpc = _FakeRpc((function, params) async {
+      if (function == 'gestionar_revision_malla_multimodal') {
+        expect((params['p_cambios'] as Map)['certifications'], [
+          {'id': 'cert_1', 'decision': 'rejected'},
+        ]);
+        return {'malla_id': 'saved-id'};
+      }
+      return response;
+    });
+
+    final saved = await _repository(rpc).decideCertification(
+      mallaId: 'saved-id',
+      certificationId: 'cert_1',
+      decision: MallaProposalDecision.rejected,
+    );
+
+    expect(
+      saved.certifications.single.decision,
+      MallaProposalDecision.rejected,
+    );
+    expect(
+      rpc.calls.map((call) => call.function),
+      isNot(contains('eliminar_malla_curricular_confirmada')),
+    );
+  });
 
   test('fallo batch no recarga ni altera decisiones locales', () async {
     final review = _review(mallaId: 'saved-id');
@@ -829,11 +1402,17 @@ void main() {
         decision: MallaProposalDecision.accepted,
       ),
       throwsA(
-        isA<StateError>().having(
-          (error) => error.message,
-          'mensaje',
-          contains('sesión cambió'),
-        ),
+        isA<MallaCertificationWriteException>()
+            .having(
+              (error) => error.status,
+              'status',
+              MallaCertificationWriteStatus.unverified,
+            )
+            .having(
+              (error) => error.cause.toString(),
+              'causa',
+              contains('sesión cambió'),
+            ),
       ),
     );
     expect(rpc.calls, hasLength(1));
@@ -1458,12 +2037,14 @@ MallaMultimodalPersistenceRepository _repository(
         expectedSupabaseProjectRef: 'testing-ref',
       ),
   String? Function()? uidProvider,
+  MallaWriteCoordinator? coordinator,
 }) => MallaMultimodalPersistenceRepository(
   rpc: rpc,
   uidProvider: uidProvider ?? () => 'firebase-user',
   firebaseProjectIdProvider: () => firebaseProject,
   supabaseProjectRef: supabaseProject,
   config: config,
+  writeCoordinator: coordinator ?? MallaWriteCoordinator(),
 );
 
 Map<String, dynamic> _response(

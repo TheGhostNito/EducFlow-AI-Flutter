@@ -67,9 +67,11 @@ class ThemeService extends ChangeNotifier {
   }
 
   void applyUserPreference(String theme, {bool notify = true}) {
-    final ThemeMode newTheme = theme == 'dark'
-        ? ThemeMode.dark
-        : ThemeMode.light;
+    final ThemeMode newTheme = switch (theme) {
+      'dark' => ThemeMode.dark,
+      'system' => ThemeMode.system,
+      _ => ThemeMode.light,
+    };
     final bool changed = _themeMode != newTheme;
     _stateVersion += 1;
     _savingTheme = false;

@@ -17,11 +17,13 @@ import '../../services/evaluaciones_service.dart';
 import '../../services/home_preferences_service.dart';
 import '../../services/home_class_status_service.dart';
 import '../../services/malla_curricular_service.dart';
+import '../../services/notification_badge_service.dart';
 import '../../services/perfil_service.dart';
 import '../../services/periodos_academicos_service.dart';
 import '../../services/sesiones_clase_service.dart';
 import '../../services/tareas_service.dart';
 import '../../services/translation_service.dart';
+import '../../widgets/app_home_header.dart';
 import '../../widgets/app_reveal.dart';
 import '../../widgets/app_scroll_header.dart';
 import '../../widgets/app_status_snackbar.dart';
@@ -1221,67 +1223,15 @@ class _DashboardPageState extends State<DashboardPage>
   // TOPBAR
   // =========================================================
 
-  Widget _buildTopbar(bool oscuro) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'EDUCFLOW AI',
-                style: TextStyle(
-                  color: _primaryColor,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
-              ),
-
-              const SizedBox(height: 5),
-
-              Text(
-                _cargandoPerfil
-                    ? (_espanol ? 'Cargando...' : 'Loading...')
-                    : (_espanol
-                          ? 'Hola, $_primerNombre 👋'
-                          : 'Hi, $_primerNombre 👋'),
-                style: TextStyle(
-                  color: oscuro
-                      ? const Color(0xFFF8FAFC)
-                      : const Color(0xFF111827),
-                  fontSize: 31,
-                  height: 1.08,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -1,
-                ),
-              ),
-
-              const SizedBox(height: 8),
-
-              Text(
-                _espanol
-                    ? 'Tu espacio académico personal.'
-                    : 'Your personal academic space.',
-                style: TextStyle(
-                  color: oscuro
-                      ? const Color(0xFFA9B1BF)
-                      : const Color(0xFF6B7280),
-                  fontSize: 14,
-                  height: 1.4,
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(width: 12),
-
-        _buildProfileMenu(oscuro),
-      ],
-    );
-  }
+  Widget _buildTopbar(bool oscuro) => AppHomeHeader(
+    saludo: _cargandoPerfil
+        ? (_espanol ? 'Cargando...' : 'Loading...')
+        : (_espanol ? 'Hola, $_primerNombre 👋' : 'Hi, $_primerNombre 👋'),
+    subtitulo: _espanol
+        ? 'Tu espacio académico personal.'
+        : 'Your personal academic space.',
+    acciones: _buildProfileMenu(oscuro),
+  );
 
   // =========================================================
   // MENÚ PERFIL
@@ -1394,13 +1344,15 @@ class _DashboardPageState extends State<DashboardPage>
 
                   const SizedBox(width: 13),
 
-                  Text(
-                    _cerrandoSesion
-                        ? (_espanol ? 'Cerrando...' : 'Signing out...')
-                        : (_espanol ? 'Cerrar sesión' : 'Sign out'),
-                    style: const TextStyle(
-                      color: Color(0xFFDC2626),
-                      fontWeight: FontWeight.w600,
+                  Flexible(
+                    child: Text(
+                      _cerrandoSesion
+                          ? (_espanol ? 'Cerrando...' : 'Signing out...')
+                          : (_espanol ? 'Cerrar sesión' : 'Sign out'),
+                      style: const TextStyle(
+                        color: Color(0xFFDC2626),
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],
@@ -1408,32 +1360,7 @@ class _DashboardPageState extends State<DashboardPage>
             ),
           ];
         },
-        child: Container(
-          width: 48,
-          height: 48,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _primaryColor,
-            borderRadius: BorderRadius.circular(15),
-            boxShadow: oscuro
-                ? const []
-                : const [
-                    BoxShadow(
-                      color: Color(0x385B5FEF),
-                      blurRadius: 18,
-                      offset: Offset(0, 8),
-                    ),
-                  ],
-          ),
-          child: Text(
-            _inicialesUsuario,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 13,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-        ),
+        child: _marcaAyuda(AppHomeAvatar(iniciales: _inicialesUsuario)),
       ),
     );
   }
@@ -1546,11 +1473,13 @@ class _DashboardPageState extends State<DashboardPage>
 
                   const SizedBox(width: 13),
 
-                  Text(
-                    _espanol ? 'Cerrar sesión' : 'Sign out',
-                    style: const TextStyle(
-                      color: Color(0xFFFF6B6B),
-                      fontWeight: FontWeight.w600,
+                  Flexible(
+                    child: Text(
+                      _espanol ? 'Cerrar sesión' : 'Sign out',
+                      style: const TextStyle(
+                        color: Color(0xFFFF6B6B),
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],
@@ -1558,24 +1487,47 @@ class _DashboardPageState extends State<DashboardPage>
             ),
           ];
         },
-        child: Container(
-          width: 38,
-          height: 38,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _primaryColor,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Text(
-            _inicialesUsuario,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w800,
+        child: _marcaAyuda(
+          Container(
+            width: 38,
+            height: 38,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _primaryColor,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              _inicialesUsuario,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+              ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _marcaAyuda([Widget? avatar]) {
+    if (!SessionController.differentiatedSession) {
+      return avatar ?? const SizedBox.shrink();
+    }
+    final badge = NotificationBadgeService.instance;
+    return ListenableBuilder(
+      listenable: badge,
+      child: avatar,
+      builder: (context, child) {
+        final pendientes = badge.actividadesAyudaSinLeer;
+        if (pendientes == 0) return child ?? const SizedBox.shrink();
+        return Semantics(
+          label: _espanol
+              ? 'Actividad sin leer en el Centro de Ayuda'
+              : 'Unread activity in the Help Center',
+          child: Badge(child: child),
+        );
+      },
     );
   }
 
@@ -1594,13 +1546,21 @@ class _DashboardPageState extends State<DashboardPage>
 
           const SizedBox(width: 13),
 
-          Text(
-            label,
-            style: TextStyle(
-              color: oscuro ? const Color(0xFFEDF1F7) : const Color(0xFF374151),
-              fontWeight: FontWeight.w500,
+          Flexible(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: oscuro
+                    ? const Color(0xFFEDF1F7)
+                    : const Color(0xFF374151),
+                fontWeight: FontWeight.w500,
+              ),
             ),
           ),
+          if (action == _ProfileAction.ajustes) ...[
+            const SizedBox(width: 8),
+            _marcaAyuda(),
+          ],
         ],
       ),
     );

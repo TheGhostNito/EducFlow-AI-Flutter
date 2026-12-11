@@ -6,6 +6,12 @@ import 'package:flutter/services.dart';
 
 import '../services/notification_badge_service.dart';
 
+typedef DestinoBarraFlotante = ({
+  IconData icono,
+  String etiqueta,
+  VoidCallback abrir,
+});
+
 class MainBottomNav extends StatefulWidget {
   const MainBottomNav({
     super.key,
@@ -64,6 +70,102 @@ class _MainBottomNavState extends State<MainBottomNav> {
   }
 
   @override
+  Widget build(BuildContext context) => BarraNavegacionFlotante(
+    visible: widget.visible,
+    contenido: (oscuro, mobile) => [
+      Expanded(
+        child: _NavigationButton(
+          icon: Ionicons.home,
+          active: widget.currentIndex == 0,
+          oscuro: oscuro,
+          mobile: mobile,
+          onTap: widget.onHome,
+        ),
+      ),
+      Expanded(
+        child: _NavigationButton(
+          icon: Ionicons.timeOutline,
+          active: widget.currentIndex == 1,
+          oscuro: oscuro,
+          mobile: mobile,
+          onTap: widget.onSchedule,
+        ),
+      ),
+      Expanded(
+        child: Center(
+          child: _AiNavigationButton(oscuro: oscuro, onTap: widget.onAi),
+        ),
+      ),
+      Expanded(
+        child: _NavigationButton(
+          icon: Ionicons.calendarClearOutline,
+          active: widget.currentIndex == 3,
+          oscuro: oscuro,
+          mobile: mobile,
+          onTap: widget.onCalendar,
+        ),
+      ),
+      Expanded(
+        child: _NavigationButton(
+          icon: Ionicons.notificationsOutline,
+          active: widget.currentIndex == 4,
+          oscuro: oscuro,
+          mobile: mobile,
+          showNotificationDot: widget.showNotificationDot,
+          notificationCount: _badgeService.unreadCount,
+          onTap: widget.onNotifications,
+        ),
+      ),
+    ],
+  );
+}
+
+class BarraNavegacionFlotante extends StatelessWidget {
+  const BarraNavegacionFlotante({
+    super.key,
+    required this.visible,
+    required this.contenido,
+  });
+
+  factory BarraNavegacionFlotante.destinos({
+    required bool visible,
+    required int seleccionado,
+    required List<DestinoBarraFlotante> destinos,
+    String? etiquetaConAvisos,
+    int avisos = 0,
+  }) => BarraNavegacionFlotante(
+    visible: visible,
+    contenido: (oscuro, mobile) => [
+      for (final (i, destino) in destinos.indexed)
+        Expanded(
+          child: Semantics(
+            label: destino.etiqueta,
+            selected: seleccionado == i,
+            button: true,
+            child: Tooltip(
+              message: destino.etiqueta,
+              excludeFromSemantics: true,
+              child: _NavigationButton(
+                icon: destino.icono,
+                active: seleccionado == i,
+                oscuro: oscuro,
+                mobile: mobile,
+                onTap: destino.abrir,
+                label: destino.etiqueta,
+                notificationCount: destino.etiqueta == etiquetaConAvisos
+                    ? avisos
+                    : 0,
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+
+  final bool visible;
+  final List<Widget> Function(bool oscuro, bool mobile) contenido;
+
+  @override
   Widget build(BuildContext context) {
     final bool oscuro = Theme.of(context).brightness == Brightness.dark;
 
@@ -93,12 +195,12 @@ class _MainBottomNavState extends State<MainBottomNav> {
         child: AnimatedSlide(
           duration: const Duration(milliseconds: 240),
           curve: Curves.easeOutCubic,
-          offset: widget.visible ? Offset.zero : const Offset(0, 1.65),
+          offset: visible ? Offset.zero : const Offset(0, 1.65),
           child: AnimatedOpacity(
             duration: const Duration(milliseconds: 180),
-            opacity: widget.visible ? 1 : 0,
+            opacity: visible ? 1 : 0,
             child: IgnorePointer(
-              ignoring: !widget.visible,
+              ignoring: !visible,
               child: Container(
                 width: barWidth,
                 height: barHeight,
@@ -123,64 +225,10 @@ class _MainBottomNavState extends State<MainBottomNav> {
                 ),
                 child: Row(
                   children: [
-                    Expanded(
-                      child: _NavigationButton(
-                        icon: Ionicons.home,
-                        active: widget.currentIndex == 0,
-                        oscuro: oscuro,
-                        mobile: mobile,
-                        onTap: widget.onHome,
-                      ),
-                    ),
-
-                    const SizedBox(width: 4),
-
-                    Expanded(
-                      child: _NavigationButton(
-                        icon: Ionicons.timeOutline,
-                        active: widget.currentIndex == 1,
-                        oscuro: oscuro,
-                        mobile: mobile,
-                        onTap: widget.onSchedule,
-                      ),
-                    ),
-
-                    const SizedBox(width: 4),
-
-                    Expanded(
-                      child: Center(
-                        child: _AiNavigationButton(
-                          oscuro: oscuro,
-                          onTap: widget.onAi,
-                        ),
-                      ),
-                    ),
-
-                    const SizedBox(width: 4),
-
-                    Expanded(
-                      child: _NavigationButton(
-                        icon: Ionicons.calendarClearOutline,
-                        active: widget.currentIndex == 3,
-                        oscuro: oscuro,
-                        mobile: mobile,
-                        onTap: widget.onCalendar,
-                      ),
-                    ),
-
-                    const SizedBox(width: 4),
-
-                    Expanded(
-                      child: _NavigationButton(
-                        icon: Ionicons.notificationsOutline,
-                        active: widget.currentIndex == 4,
-                        oscuro: oscuro,
-                        mobile: mobile,
-                        showNotificationDot: widget.showNotificationDot,
-                        notificationCount: _badgeService.unreadCount,
-                        onTap: widget.onNotifications,
-                      ),
-                    ),
+                    for (final (i, boton) in contenido(
+                      oscuro,
+                      mobile,
+                    ).indexed) ...[if (i != 0) const SizedBox(width: 4), boton],
                   ],
                 ),
               ),
@@ -205,6 +253,7 @@ class _NavigationButton extends StatefulWidget {
     required this.onTap,
     this.showNotificationDot = false,
     this.notificationCount = 0,
+    this.label,
   });
 
   final IconData icon;
@@ -213,6 +262,7 @@ class _NavigationButton extends StatefulWidget {
   final bool mobile;
   final bool showNotificationDot;
   final int notificationCount;
+  final String? label;
 
   final VoidCallback onTap;
 
@@ -319,7 +369,36 @@ class _NavigationButtonState extends State<_NavigationButton>
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Icon(widget.icon, color: color, size: widget.mobile ? 21 : 23),
+                if (widget.label case final etiqueta?)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(widget.icon, color: color, size: 19),
+                        const SizedBox(height: 2),
+                        Text(
+                          etiqueta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.labelSmall
+                              ?.copyWith(
+                                color: widget.active
+                                    ? color
+                                    : Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                              ),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  Icon(
+                    widget.icon,
+                    color: color,
+                    size: widget.mobile ? 21 : 23,
+                  ),
 
                 if (widget.notificationCount > 0)
                   Positioned(

@@ -102,9 +102,10 @@ class _CalendarClassDetailSheet extends StatelessWidget {
           ),
         ),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: ListView(
+        primary: false,
+        shrinkWrap: true,
+        padding: EdgeInsets.zero,
         children: [
           Center(
             child: Container(

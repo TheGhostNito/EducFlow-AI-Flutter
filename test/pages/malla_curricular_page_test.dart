@@ -16,7 +16,9 @@ import 'package:eduflow_ai/services/ocr_file_picker_service.dart';
 import 'package:eduflow_ai/services/translation_service.dart';
 import 'package:eduflow_ai/widgets/app_full_screen_loading.dart';
 import 'package:eduflow_ai/widgets/app_scroll_header.dart';
+import 'package:eduflow_ai/widgets/app_viewport.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -37,6 +39,7 @@ class _FakeMalla implements MallaCurricularGateway {
   @override
   bool multimodalTestingSampleEnabled = false;
   MallaImportReview? loadedMultimodalReview;
+  int multimodalReadCalls = 0;
   Future<MallaImportReview?>? multimodalLoadResult;
   int multimodalConfirmCalls = 0;
   Completer<void>? multimodalConfirmGate;
@@ -49,6 +52,9 @@ class _FakeMalla implements MallaCurricularGateway {
   Object? prerequisiteDecisionError;
   Completer<MallaImportReview>? prerequisiteDecisionCompleter;
   final List<MallaProposalDecision> prerequisiteDecisions = [];
+  int certificationDecisionCalls = 0;
+  Object? certificationDecisionError;
+  final List<MallaProposalDecision> certificationDecisions = [];
   int membershipDecisionCalls = 0;
   Object? membershipDecisionError;
   Completer<MallaImportReview>? membershipDecisionCompleter;
@@ -156,8 +162,12 @@ class _FakeMalla implements MallaCurricularGateway {
   }
 
   @override
-  Future<MallaImportReview?> cargarRevisionMultimodal() async =>
-      await (multimodalLoadResult ?? Future.value(loadedMultimodalReview));
+  Future<MallaImportReview?> cargarRevisionMultimodal({
+    String? expectedMallaId,
+  }) async {
+    multimodalReadCalls++;
+    return await (multimodalLoadResult ?? Future.value(loadedMultimodalReview));
+  }
 
   @override
   Future<MallaCurricular> procesar(
@@ -251,21 +261,54 @@ class _FakeMalla implements MallaCurricularGateway {
     required String certificationId,
     required String courseId,
     required MallaProposalDecision decision,
+    MallaImportReview? review,
   }) async {
     membershipDecisionCalls++;
     membershipDecisions.add(decision);
     if (membershipDecisionError != null) throw membershipDecisionError!;
     final pending = membershipDecisionCompleter;
     if (pending != null) return pending.future;
-    final review = loadedMultimodalReview!;
-    final certification = review.certifications.singleWhere(
+    final savedReview = loadedMultimodalReview!;
+    final certification = savedReview.certifications.singleWhere(
       (item) => item.id == certificationId,
     );
+    if (decision == MallaProposalDecision.accepted &&
+        certification.decision != MallaProposalDecision.accepted) {
+      throw const PostgrestException(
+        message: 'membresia_sin_certificacion_aceptada',
+        code: '22023',
+      );
+    }
     final membership = certification.memberships.singleWhere(
       (item) => item.courseId == courseId,
     );
     membership.decision = decision;
-    return review;
+    return savedReview;
+  }
+
+  @override
+  Future<MallaImportReview> decidirCertificacion({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  }) async {
+    certificationDecisionCalls++;
+    certificationDecisions.add(decision);
+    if (certificationDecisionError != null) {
+      throw certificationDecisionError!;
+    }
+    final savedReview = loadedMultimodalReview!;
+    final certification = savedReview.certifications.singleWhere(
+      (item) => item.id == certificationId,
+    );
+    certification.decision = decision;
+    if (decision == MallaProposalDecision.rejected) {
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.rejected;
+      }
+    }
+    return savedReview;
   }
 
   @override
@@ -298,9 +341,97 @@ class _FakeMalla implements MallaCurricularGateway {
   }
 
   @override
-  Future<void> cambiarEstado(RamoMalla ramo, String estado) async {
+  Future<void> cambiarEstado(
+    RamoMalla ramo,
+    String estado, {
+    required MallaCurricular malla,
+  }) async {
     ramo.estado = estado;
   }
+}
+
+class _ControlledMallaRpc implements MallaMultimodalRpcClient {
+  _ControlledMallaRpc(this.review);
+
+  final MallaImportReview review;
+  final write = Completer<Map<String, dynamic>>();
+  int writes = 0;
+
+  MallaMultimodalPersistenceRepository repository(
+    MallaWriteCoordinator coordinator,
+  ) => MallaMultimodalPersistenceRepository(
+    rpc: this,
+    uidProvider: () => 'widget-user',
+    firebaseProjectIdProvider: () => 'widget-firebase',
+    supabaseProjectRef: 'widget-supabase',
+    config: const MallaMultimodalPersistenceConfig(
+      requested: true,
+      expectedFirebaseProjectId: 'widget-firebase',
+      expectedSupabaseProjectRef: 'widget-supabase',
+    ),
+    writeCoordinator: coordinator,
+  );
+
+  @override
+  Future<dynamic> invoke(String function, Map<String, dynamic> params) async {
+    switch (function) {
+      case 'gestionar_revision_malla_multimodal':
+        writes++;
+        return write.future;
+      case 'obtener_malla_multimodal':
+        final payload = const MallaMultimodalPersistenceCodec().encode(review);
+        return {
+          ...payload,
+          'id': review.malla.id,
+          'file_name': review.malla.archivoNombre,
+          'import_source': 'multimodal',
+          'review_state': 'pending',
+          'confirmed_at': '2026-11-11T00:00:00Z',
+          'courses': [
+            for (final value in payload['courses'] as List)
+              {...(value as Map), 'duplicate_code_verified': false},
+          ],
+        };
+      default:
+        fail('Operación RPC inesperada: $function');
+    }
+  }
+}
+
+class _CoordinatedMalla extends _FakeMalla
+    implements MallaCurricularWriteAccess {
+  _CoordinatedMalla(this.repository) {
+    multimodalPersistenceEnabled = true;
+  }
+  final MallaMultimodalPersistenceRepository repository;
+
+  @override
+  Listenable get writeChanges => repository.writeCoordinator;
+
+  @override
+  MallaWritePhase? writePhase(String mallaId) => repository.writePhase(mallaId);
+
+  @override
+  bool requiresRefresh(MallaImportReview review) =>
+      repository.requiresRefresh(review);
+
+  @override
+  Future<MallaImportReview?> cargarRevisionMultimodal({
+    String? expectedMallaId,
+  }) => repository.load(expectedMallaId: expectedMallaId);
+
+  @override
+  Future<MallaImportReview> decidirCertificacion({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  }) => repository.decideCertification(
+    mallaId: mallaId,
+    certificationId: certificationId,
+    decision: decision,
+    review: review,
+  );
 }
 
 class _FakeDocuments implements OcrDocumentGateway {
@@ -586,6 +717,37 @@ Future<void> _expandPersistedSection(WidgetTester tester, Key key) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _openPersistedCertification(
+  WidgetTester tester,
+  String certificationId,
+) async {
+  await _expandPersistedSection(
+    tester,
+    const Key('malla-certifications-group-section'),
+  );
+  final group = find.byKey(ValueKey('certification-group-$certificationId'));
+  await tester.scrollUntilVisible(
+    group,
+    160,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
+  await tester.drag(find.byType(ListView).first, const Offset(0, 120));
+  await tester.pumpAndSettle();
+  await tester.tap(group.hitTestable());
+  await tester.pumpAndSettle();
+  final parent = find.byKey(ValueKey('certification-parent-$certificationId'));
+  await tester.scrollUntilVisible(
+    parent,
+    100,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
+  await tester.drag(find.byType(ListView).first, const Offset(0, 120));
+  await tester.pumpAndSettle();
+  expect(parent.hitTestable(), findsOneWidget);
+}
+
 Future<void> _openAcademicRequirement(WidgetTester tester, String title) async {
   await _expandPersistedSection(
     tester,
@@ -647,6 +809,148 @@ void main() {
     DeveloperToolsConfig.debugOverride = true;
   });
   tearDown(() => DeveloperToolsConfig.debugOverride = null);
+
+  for (final size in [const Size(320, 540), const Size(640, 320)]) {
+    testWidgets('BUG-003 permite arrastrar desde el encabezado en $size', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final review = _savedGroupedReview();
+      review.malla.ramos.addAll([
+        for (var index = 0; index < 36; index++)
+          RamoMalla(
+            id: 'scroll_$index',
+            nombre: 'Asignatura $index',
+            codigo: 'SC$index',
+            semestre: 1,
+            creditos: 4,
+          ),
+      ]);
+      final service = _FakeMalla()
+        ..multimodalPersistenceEnabled = true
+        ..loadedMultimodalReview = review;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MallaCurricularPage(
+            service: service,
+            documents: _FakeDocuments(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final list = find.byType(ListView);
+      final controller = tester.widget<ListView>(list).controller!;
+      expect(find.byType(Scrollable), findsOneWidget);
+      await tester.drag(list, const Offset(0, -160));
+      await tester.pumpAndSettle();
+      final before = controller.offset;
+      expect(before, greaterThan(24));
+
+      final header = find.byType(AppScrollHeader);
+      final gesture = await tester.startGesture(tester.getCenter(header));
+      await gesture.moveBy(const Offset(0, 30));
+      await gesture.moveBy(const Offset(0, 60));
+      await tester.pump();
+      expect(controller.offset, lessThan(before));
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      final lastCourse = find.byKey(const ValueKey('malla-course-scroll_35'));
+      for (
+        var step = 0;
+        step < 40 && lastCourse.hitTestable().evaluate().isEmpty;
+        step++
+      ) {
+        await tester.drag(list, Offset(0, -size.height * 0.65));
+        await tester.pumpAndSettle();
+      }
+      expect(lastCourse.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'BUG-003 conserva la navegación durante una recarga de consulta',
+    (tester) async {
+      final review = _savedGroupedReview();
+      final certification = review.certifications.single;
+      final coordinator = MallaWriteCoordinator();
+      addTearDown(coordinator.dispose);
+      final rpc = _ControlledMallaRpc(review);
+      final service = _CoordinatedMalla(rpc.repository(coordinator));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MallaCurricularPage(
+            service: service,
+            documents: _FakeDocuments(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _pickSemester(tester, 2);
+
+      final operation = coordinator.begin((
+        project: 'widget-firebase/widget-supabase',
+        uid: 'widget-user',
+        mallaId: review.malla.id,
+      ));
+      coordinator.defer(operation, MallaWritePhase.uncertain);
+      await tester.pumpAndSettle();
+      await _openPersistedCertification(tester, certification.id);
+      final menuContainer = find.byKey(
+        ValueKey('certification-parent-${certification.id}'),
+      );
+      final menu = find.descendant(
+        of: menuContainer,
+        matching: find.byType(PopupMenuButton<MallaProposalDecision>),
+      );
+      expect(
+        tester.widget<PopupMenuButton<MallaProposalDecision>>(menu).enabled,
+        isFalse,
+      );
+
+      final list = find.byType(ListView);
+      final controller = tester.widget<ListView>(list).controller!;
+      final reload = find.byKey(const Key('malla-certification-reload'));
+      await tester.ensureVisible(reload);
+      await tester.pumpAndSettle();
+      final before = controller.offset;
+      expect(before, greaterThan(0));
+      certification.decision = MallaProposalDecision.accepted;
+      await tester.tap(reload.hitTestable());
+      await tester.pumpAndSettle();
+      expect(controller.offset, before);
+      expect(find.text('Semestre 2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('malla-course-destino')),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<PopupMenuButton<MallaProposalDecision>>(menu).enabled,
+        isFalse,
+      );
+
+      final certifications = find.byKey(
+        const Key('malla-certifications-group-section'),
+      );
+      final title = find.descendant(
+        of: certifications,
+        matching: find.text('Certificaciones'),
+      );
+      await tester.ensureVisible(title);
+      await tester.tap(title.hitTestable());
+      await tester.pumpAndSettle();
+      expect(menu, findsNothing);
+      await tester.tap(title.hitTestable());
+      await tester.pumpAndSettle();
+      expect(certifications, findsOneWidget);
+      expect(rpc.writes, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   test('selector OCR conserva los tipos permitidos por extensión', () {
     expect(
@@ -2051,6 +2355,26 @@ void main() {
       await tester.tap(group);
       await tester.pumpAndSettle();
 
+      await tester.drag(find.byType(ListView).first, const Offset(0, 140));
+      await tester.pumpAndSettle();
+      final certificationMenu = find.byKey(
+        const ValueKey('certification-parent-cert-architecture'),
+      );
+      await tester.ensureVisible(certificationMenu);
+      await tester.tap(certificationMenu);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Descartada').last);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('malla-certification-discard-confirm')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('malla-certification-discard-cancel')),
+      );
+      await tester.pumpAndSettle();
+      expect(service.deleteCalls, 0);
+
       await tester.tap(
         find.byKey(const ValueKey('select-membership-cert-architecture-b')),
       );
@@ -2677,6 +3001,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(service.relationshipBatchCalls, 1);
+    expect(service.deleteCalls, 0);
     expect(service.membershipBatches.single, ['cert_testing:base_sugerida']);
     expect(certification.decision, MallaProposalDecision.accepted);
     expect(
@@ -2695,6 +3020,638 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets('resuelve certificación persistida pendiente sin asociaciones', (
+    tester,
+  ) async {
+    final review = _savedGroupedReview();
+    final certification = review.certifications.single
+      ..decision = MallaProposalDecision.pending;
+    for (final membership in certification.memberships) {
+      membership.decision = MallaProposalDecision.suggested;
+    }
+    final service = _FakeMalla()
+      ..multimodalPersistenceEnabled = true
+      ..loadedMultimodalReview = review;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MallaCurricularPage(
+          service: service,
+          documents: _FakeDocuments(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _openPersistedCertification(tester, certification.id);
+
+    await tester.tap(
+      find.byKey(ValueKey('certification-parent-${certification.id}')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirmada').last);
+    await tester.pumpAndSettle();
+
+    expect(service.certificationDecisionCalls, 1);
+    expect(service.certificationDecisions, [MallaProposalDecision.accepted]);
+    expect(service.relationshipBatchCalls, 0);
+    expect(certification.decision, MallaProposalDecision.accepted);
+    expect(
+      certification.memberships.every(
+        (item) => item.decision == MallaProposalDecision.suggested,
+      ),
+      isTrue,
+    );
+    final checkbox = tester.widget<Checkbox>(
+      find.byKey(
+        ValueKey(
+          'select-membership-${certification.id}-${certification.memberships.first.courseId}',
+        ),
+      ),
+    );
+    expect(checkbox.onChanged, isNotNull);
+  });
+
+  testWidgets(
+    'recupera certificación rechazada y luego confirma solo la selección',
+    (tester) async {
+      final review = _savedGroupedReview();
+      final certification = review.certifications.single
+        ..decision = MallaProposalDecision.rejected;
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.suggested;
+      }
+      final service = _FakeMalla()
+        ..multimodalPersistenceEnabled = true
+        ..loadedMultimodalReview = review;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MallaCurricularPage(
+            service: service,
+            documents: _FakeDocuments(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openPersistedCertification(tester, certification.id);
+
+      final parent = find.byKey(
+        ValueKey('certification-parent-${certification.id}'),
+      );
+      await tester.tap(parent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirmada').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        find.byKey(const Key('malla-certification-recover-confirm')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('malla-certification-recover-cancel')),
+      );
+      await tester.pumpAndSettle();
+      expect(service.certificationDecisionCalls, 0);
+
+      await tester.tap(parent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirmada').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(
+        find.byKey(const Key('malla-certification-recover-confirm')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(service.certificationDecisionCalls, 1);
+      expect(service.relationshipBatchCalls, 0);
+      expect(
+        certification.memberships.every(
+          (item) => item.decision == MallaProposalDecision.suggested,
+        ),
+        isTrue,
+      );
+
+      final excluded = certification.memberships.first;
+      await tester.tap(
+        find.byKey(
+          ValueKey(
+            'select-membership-${certification.id}-${excluded.courseId}',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(ValueKey('confirm-certification-group-${certification.id}')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(service.relationshipBatchCalls, 1);
+      expect(
+        service.membershipBatches.single,
+        certification.memberships
+            .where((item) => item.courseId != excluded.courseId)
+            .map((item) => '${certification.id}:${item.courseId}')
+            .toList(),
+      );
+      expect(excluded.decision, MallaProposalDecision.suggested);
+      expect(service.deleteCalls, 0);
+    },
+  );
+
+  testWidgets('confirma certificación persistida sin membresías', (
+    tester,
+  ) async {
+    final review = _savedGroupedReview();
+    final certification = review.certifications.single
+      ..decision = MallaProposalDecision.pending
+      ..memberships.clear();
+    final service = _FakeMalla()
+      ..multimodalPersistenceEnabled = true
+      ..loadedMultimodalReview = review;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MallaCurricularPage(
+          service: service,
+          documents: _FakeDocuments(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _openPersistedCertification(tester, certification.id);
+
+    await tester.tap(
+      find.byKey(ValueKey('certification-parent-${certification.id}')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirmada').last);
+    await tester.pumpAndSettle();
+
+    expect(certification.decision, MallaProposalDecision.accepted);
+    expect(service.certificationDecisionCalls, 1);
+    expect(service.relationshipBatchCalls, 0);
+    expect(find.text('0 asignaturas · 0 seleccionadas'), findsOneWidget);
+  });
+
+  testWidgets(
+    'descarta, reabre, recupera y vuelve a confirmar una sola asignatura',
+    (tester) async {
+      final review = _savedGroupedReview();
+      final certification = review.certifications.single
+        ..decision = MallaProposalDecision.accepted;
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.accepted;
+      }
+      final service = _FakeMalla()
+        ..multimodalPersistenceEnabled = true
+        ..loadedMultimodalReview = review;
+      Widget page() => MaterialApp(
+        home: MallaCurricularPage(
+          service: service,
+          documents: _FakeDocuments(),
+        ),
+      );
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      await _openPersistedCertification(tester, certification.id);
+
+      Future<void> chooseParent(String label) async {
+        await tester.tap(
+          find.byKey(ValueKey('certification-parent-${certification.id}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(label).last);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      Future<void> reopen() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(page());
+        await tester.pumpAndSettle();
+        await _openPersistedCertification(tester, certification.id);
+      }
+
+      await chooseParent('Descartada');
+      expect(find.textContaining('sus asignaturas asociadas'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const Key('malla-certification-discard-cancel')),
+      );
+      await tester.pumpAndSettle();
+      expect(service.certificationDecisionCalls, 0);
+      expect(
+        certification.memberships.map((item) => item.decision),
+        everyElement(MallaProposalDecision.accepted),
+      );
+
+      await chooseParent('Descartada');
+      await tester.tap(
+        find.byKey(const Key('malla-certification-discard-confirm')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(certification.decision, MallaProposalDecision.rejected);
+      expect(service.certificationDecisionCalls, 1);
+      expect(service.deleteCalls, 0);
+      expect(
+        certification.memberships.map((item) => item.decision),
+        everyElement(MallaProposalDecision.rejected),
+      );
+
+      await reopen();
+      await chooseParent('Confirmada');
+      await tester.tap(
+        find.byKey(const Key('malla-certification-recover-confirm')),
+      );
+      await tester.pumpAndSettle();
+      expect(certification.decision, MallaProposalDecision.accepted);
+      expect(
+        certification.memberships.map((item) => item.decision),
+        everyElement(MallaProposalDecision.rejected),
+      );
+      final selected = certification.memberships.first;
+      final action = find.byKey(
+        ValueKey(
+          'grouped-membership-menu-${certification.id}-${selected.courseId}',
+        ),
+      );
+      expect(action.hitTestable(), findsOneWidget);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirmada').last);
+      await tester.pumpAndSettle();
+      expect(service.membershipDecisions, [MallaProposalDecision.accepted]);
+      expect(service.relationshipBatchCalls, 0);
+
+      await reopen();
+      expect(service.multimodalReadCalls, 3);
+      expect(selected.decision, MallaProposalDecision.accepted);
+      expect(
+        certification.memberships.skip(1).map((item) => item.decision),
+        everyElement(MallaProposalDecision.rejected),
+      );
+      expect(service.deleteCalls, 0);
+    },
+  );
+
+  testWidgets('diálogo de descarte cabe en orientación horizontal pequeña', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(640, 320));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final review = _savedGroupedReview();
+    final certification = review.certifications.single;
+    for (final membership in certification.memberships) {
+      membership.decision = MallaProposalDecision.suggested;
+    }
+    final service = _FakeMalla()
+      ..multimodalPersistenceEnabled = true
+      ..loadedMultimodalReview = review;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MallaCurricularPage(
+          service: service,
+          documents: _FakeDocuments(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _openPersistedCertification(tester, certification.id);
+    await tester.tap(
+      find.byKey(ValueKey('certification-parent-${certification.id}')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Descartada').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(
+      find.byKey(const Key('malla-certification-discard-confirm')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final status in MallaCertificationWriteStatus.values) {
+    testWidgets('maneja escritura de certificación ${status.name}', (
+      tester,
+    ) async {
+      final review = _savedGroupedReview();
+      final certification = review.certifications.single
+        ..decision = MallaProposalDecision.pending;
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.suggested;
+      }
+      final service = _FakeMalla()
+        ..multimodalPersistenceEnabled = true
+        ..loadedMultimodalReview = review
+        ..certificationDecisionError = MallaCertificationWriteException(
+          status,
+          const FormatException('discrepancia'),
+        );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MallaCurricularPage(
+            service: service,
+            documents: _FakeDocuments(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openPersistedCertification(tester, certification.id);
+      final parent = find.byKey(
+        ValueKey('certification-parent-${certification.id}'),
+      );
+      await tester.tap(parent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirmada').last);
+      await tester.pumpAndSettle();
+
+      final reload = find.byKey(const Key('malla-certification-reload'));
+      expect(service.certificationDecisionCalls, 1);
+      if (status == MallaCertificationWriteStatus.rejected) {
+        expect(
+          find.textContaining('El servidor rechazó el cambio'),
+          findsOneWidget,
+        );
+        expect(reload, findsNothing);
+        expect(parent, findsOneWidget);
+        return;
+      }
+      expect(reload.hitTestable(), findsOneWidget);
+      final parentMenu = find.descendant(
+        of: parent,
+        matching: find.byType(PopupMenuButton<MallaProposalDecision>),
+      );
+      expect(
+        tester
+            .widget<PopupMenuButton<MallaProposalDecision>>(parentMenu)
+            .enabled,
+        isFalse,
+      );
+      expect(find.textContaining('otro dispositivo'), findsNothing);
+      expect(find.textContaining('otro documento'), findsNothing);
+
+      final failedRead = Completer<MallaImportReview?>();
+      service.multimodalLoadResult = failedRead.future;
+      await tester.tap(reload);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(reload).onPressed, isNull);
+      failedRead.completeError(TimeoutException('lectura'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<PopupMenuButton<MallaProposalDecision>>(parentMenu)
+            .enabled,
+        isFalse,
+      );
+      expect(find.textContaining('edición sigue en pausa'), findsOneWidget);
+
+      service.multimodalLoadResult = null;
+      certification.decision = MallaProposalDecision.accepted;
+      await tester.tap(reload);
+      await tester.pumpAndSettle();
+      final uncertain = status == MallaCertificationWriteStatus.uncertain;
+      expect(reload, uncertain ? findsOneWidget : findsNothing);
+      expect(
+        tester
+            .widget<PopupMenuButton<MallaProposalDecision>>(parentMenu)
+            .enabled,
+        !uncertain,
+      );
+      expect(service.certificationDecisionCalls, 1);
+      expect(service.multimodalReadCalls, 3);
+      expect(service.relationshipBatchCalls, 0);
+    });
+  }
+
+  testWidgets(
+    'atrás y reapertura conservan la operación, incluso si falla tras desmontar',
+    (tester) async {
+      final review = _savedGroupedReview();
+      final certification = review.certifications.single
+        ..decision = MallaProposalDecision.pending;
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.suggested;
+      }
+      final coordinator = MallaWriteCoordinator();
+      final rpc = _ControlledMallaRpc(review);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) {
+              return Scaffold(
+                body: TextButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => MallaCurricularPage(
+                        service: _CoordinatedMalla(rpc.repository(coordinator)),
+                        documents: _FakeDocuments(),
+                      ),
+                    ),
+                  ),
+                  child: const Text('Abrir malla'),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.tap(find.text('Abrir malla'));
+      await tester.pumpAndSettle();
+      await _openPersistedCertification(tester, certification.id);
+      final parent = find.byKey(
+        ValueKey('certification-parent-${certification.id}'),
+      );
+      await tester.tap(parent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirmada').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(rpc.writes, 1);
+      expect(
+        rpc.repository(coordinator).writePhase(review.malla.id),
+        MallaWritePhase.running,
+      );
+
+      Navigator.of(tester.element(find.byType(MallaCurricularPage))).maybePop();
+      await tester.pumpAndSettle();
+      expect(find.byType(MallaCurricularPage), findsNothing);
+      await tester.tap(find.text('Abrir malla'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Hay un cambio en curso'), findsOneWidget);
+      Navigator.of(tester.element(find.byType(MallaCurricularPage))).maybePop();
+      await tester.pumpAndSettle();
+      rpc.write.completeError(TimeoutException('transporte'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Abrir malla'));
+      await tester.pumpAndSettle();
+      final reload = find.byKey(const Key('malla-certification-reload'));
+      expect(reload, findsOneWidget);
+      await tester.tap(reload);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('La edición sigue bloqueada'), findsOneWidget);
+      await _openPersistedCertification(tester, certification.id);
+      final menu = find.descendant(
+        of: parent,
+        matching: find.byType(PopupMenuButton<MallaProposalDecision>),
+      );
+      expect(
+        tester.widget<PopupMenuButton<MallaProposalDecision>>(menu).enabled,
+        isFalse,
+      );
+      expect(rpc.writes, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'reabre en solo lectura si se confirmó una asociación no solicitada',
+    (tester) async {
+      final remote = _savedGroupedReview();
+      final certification = remote.certifications.single
+        ..decision = MallaProposalDecision.suggested;
+      for (final membership in certification.memberships) {
+        membership.decision = MallaProposalDecision.suggested;
+      }
+      final coordinator = MallaWriteCoordinator();
+      final rpc = _ControlledMallaRpc(remote);
+      final writer = rpc.repository(coordinator);
+
+      final before = (await writer.load())!;
+      final pending = writer.decideCertification(
+        mallaId: before.malla.id,
+        certificationId: certification.id,
+        decision: MallaProposalDecision.accepted,
+        review: before,
+      );
+      final failure = expectLater(
+        pending,
+        throwsA(
+          isA<MallaCertificationWriteException>().having(
+            (error) => error.status,
+            'estado',
+            MallaCertificationWriteStatus.unverified,
+          ),
+        ),
+      );
+      certification.decision = MallaProposalDecision.accepted;
+      certification.memberships.first.decision = MallaProposalDecision.accepted;
+      rpc.write.complete({'malla_id': remote.malla.id});
+      await failure;
+
+      Future<_CoordinatedMalla> reopen() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+        final reopened = _CoordinatedMalla(rpc.repository(coordinator));
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MallaCurricularPage(
+              service: reopened,
+              documents: _FakeDocuments(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        return reopened;
+      }
+
+      var reopened = await reopen();
+      expect(
+        find.textContaining('aún no verifica el resultado esperado'),
+        findsOneWidget,
+      );
+      await _openPersistedCertification(tester, certification.id);
+      final menu = find.descendant(
+        of: find.byKey(ValueKey('certification-parent-${certification.id}')),
+        matching: find.byType(PopupMenuButton<MallaProposalDecision>),
+      );
+      expect(
+        tester.widget<PopupMenuButton<MallaProposalDecision>>(menu).enabled,
+        isFalse,
+      );
+      expect(reopened.writePhase(remote.malla.id), MallaWritePhase.unverified);
+      expect(rpc.writes, 1);
+
+      final reload = find.byKey(const Key('malla-certification-reload'));
+      Future<void> reloadFromTop() async {
+        tester
+            .widget<ListView>(find.byType(ListView).first)
+            .controller!
+            .jumpTo(0);
+        await tester.pumpAndSettle();
+        expect(reload.hitTestable(), findsOneWidget);
+        await tester.tap(reload.hitTestable());
+        await tester.pumpAndSettle();
+      }
+
+      await reloadFromTop();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<PopupMenuButton<MallaProposalDecision>>(menu).enabled,
+        isFalse,
+      );
+
+      reopened = await reopen();
+      expect(reopened.writePhase(remote.malla.id), MallaWritePhase.unverified);
+      expect(reload, findsOneWidget);
+
+      certification.memberships.first.decision =
+          MallaProposalDecision.suggested;
+      await reloadFromTop();
+      expect(reopened.writePhase(remote.malla.id), isNull);
+      expect(reload, findsNothing);
+      expect(rpc.writes, 1);
+    },
+  );
+
+  testWidgets(
+    'una ficha abierta pierde permiso de edición durante una escritura',
+    (tester) async {
+      final review = _savedAcademicReview();
+      final coordinator = MallaWriteCoordinator();
+      final rpc = _ControlledMallaRpc(review);
+      final service = _CoordinatedMalla(rpc.repository(coordinator));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MallaCurricularPage(
+            service: service,
+            documents: _FakeDocuments(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _pickSemester(tester, 2);
+      final course = find.byKey(const ValueKey('malla-course-destino'));
+      await tester.ensureVisible(course);
+      await tester.tap(course);
+      await tester.pumpAndSettle();
+      expect(find.text('Corregir datos'), findsOneWidget);
+      final pending = service.decidirCertificacion(
+        mallaId: review.malla.id,
+        certificationId: review.certifications.single.id,
+        decision: MallaProposalDecision.rejected,
+      );
+      final wait = expectLater(
+        pending,
+        throwsA(isA<MallaCertificationWriteException>()),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Corregir datos'));
+      await tester.pumpAndSettle();
+      expect(find.text('Corregir datos'), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('malla-state-selector')));
+      await tester.tap(find.byKey(const Key('malla-state-selector')));
+      await tester.pumpAndSettle();
+      expect(find.text('Aprobada'), findsNothing);
+      expect(service.editCalls, 0);
+      rpc.write.completeError(TimeoutException('transporte'));
+      await tester.pumpAndSettle();
+      await wait;
+      expect(rpc.writes, 1);
+    },
+  );
 
   testWidgets('fallo agrupado conserva sugerencias y no muestra éxito', (
     tester,
@@ -2864,17 +3821,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      if (decision == MallaProposalDecision.accepted) {
-        expect(service.relationshipBatchCalls, 1);
-        expect(service.membershipBatches.single, [
-          'cert_testing:base_sugerida',
-        ]);
-        expect(service.membershipDecisionCalls, 0);
-      } else {
-        expect(service.relationshipBatchCalls, 0);
-        expect(service.membershipDecisionCalls, 1);
-        expect(service.membershipDecisions, [decision]);
-      }
+      expect(service.relationshipBatchCalls, 0);
+      expect(service.membershipDecisionCalls, 1);
+      expect(service.membershipDecisions, [decision]);
       expect(review.certifications.single.memberships.last.decision, decision);
       expect(
         find.descendant(
@@ -2942,11 +3891,11 @@ void main() {
     tester,
   ) async {
     final review = _savedAcademicReview();
-    final completer = Completer<void>();
+    final completer = Completer<MallaImportReview>();
     final service = _FakeMalla()
       ..multimodalPersistenceEnabled = true
       ..loadedMultimodalReview = review
-      ..relationshipBatchGate = completer;
+      ..membershipDecisionCompleter = completer;
     await tester.pumpWidget(
       MaterialApp(
         home: MallaCurricularPage(
@@ -2975,15 +3924,17 @@ void main() {
     await tester.tap(find.text('Confirmada').last);
     await tester.pump();
 
-    expect(service.relationshipBatchCalls, 1);
+    expect(service.membershipDecisionCalls, 1);
     expect(
       find.byKey(const Key('malla-persisted-group-saving')),
       findsOneWidget,
     );
 
-    completer.complete();
+    review.certifications.single.memberships.last.decision =
+        MallaProposalDecision.accepted;
+    completer.complete(review);
     await tester.pumpAndSettle();
-    expect(service.relationshipBatchCalls, 1);
+    expect(service.membershipDecisionCalls, 1);
     expect(tester.takeException(), isNull);
   });
 
@@ -4139,6 +5090,7 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             theme: ThemeData(brightness: brightness),
+            builder: (context, child) => AppViewport(child: child!),
             home: MallaCurricularPage(
               service: service,
               documents: _FakeDocuments(),

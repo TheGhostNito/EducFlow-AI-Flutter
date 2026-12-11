@@ -14,6 +14,7 @@ class OcrDocumentResult {
     required this.path,
     required this.mimeType,
     required this.sizeBytes,
+    this.copiaRevisada = false,
   });
 
   final String originalName;
@@ -21,6 +22,7 @@ class OcrDocumentResult {
   final String path;
   final String mimeType;
   final int sizeBytes;
+  final bool copiaRevisada;
 }
 
 class OcrDocumentService implements OcrDocumentGateway {
@@ -48,6 +50,7 @@ class OcrDocumentService implements OcrDocumentGateway {
       path: uploaded.path,
       mimeType: uploaded.mimeType,
       sizeBytes: uploaded.sizeBytes,
+      copiaRevisada: pickedFile.copiaRevisada,
     );
   }
 

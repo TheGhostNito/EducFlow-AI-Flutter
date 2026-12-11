@@ -241,10 +241,7 @@ class _EvaluationEditSheetState extends State<_EvaluationEditSheet> {
   }
 
   String _displayTime(TimeOfDay time) {
-    return MaterialLocalizations.of(context).formatTimeOfDay(
-      time,
-      alwaysUse24HourFormat: _timeFormatService.use24HourFormat(context),
-    );
+    return _timeFormatService.formatTime(context, time);
   }
 
   String _storedTime(TimeOfDay time) {
@@ -629,21 +626,12 @@ class _EvaluationEditSheetState extends State<_EvaluationEditSheet> {
   Future<void> _chooseTime() async {
     HapticFeedback.selectionClick();
 
-    final bool use24Hours = _timeFormatService.use24HourFormat(context);
-
-    final TimeOfDay? result = await showTimePicker(
+    final TimeOfDay? result = await _timeFormatService.pickTime(
       context: context,
       initialTime: _time ?? const TimeOfDay(hour: 9, minute: 0),
       helpText: widget.spanish ? 'Hora de evaluación' : 'Evaluation time',
       cancelText: widget.spanish ? 'Cancelar' : 'Cancel',
       confirmText: widget.spanish ? 'Aceptar' : 'OK',
-      builder: (pickerContext, child) {
-        return MediaQuery(
-          data: MediaQuery.of(pickerContext)
-              .copyWith(alwaysUse24HourFormat: use24Hours),
-          child: child!,
-        );
-      },
     );
 
     if (!mounted || result == null) {
@@ -817,9 +805,6 @@ class _EvaluationEditSheetState extends State<_EvaluationEditSheet> {
                     setState(() {});
                   }
                 },
-                onTapOutside: (_) {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
                 decoration: InputDecoration(
                   labelText: widget.spanish ? 'Título *' : 'Title *',
                   hintText: widget.spanish
@@ -927,9 +912,6 @@ class _EvaluationEditSheetState extends State<_EvaluationEditSheet> {
                 controller: _descriptionController,
                 minLines: 3,
                 maxLines: 5,
-                onTapOutside: (_) {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
                 decoration: InputDecoration(
                   labelText: widget.spanish ? 'Descripción' : 'Description',
                   hintText: widget.spanish ? 'Opcional' : 'Optional',
@@ -996,9 +978,6 @@ class _EvaluationEditSheetState extends State<_EvaluationEditSheet> {
                   if (_showErrors) {
                     setState(() {});
                   }
-                },
-                onTapOutside: (_) {
-                  FocusManager.instance.primaryFocus?.unfocus();
                 },
                 decoration: InputDecoration(
                   labelText: widget.spanish ? 'Ponderación (%)' : 'Weight (%)',

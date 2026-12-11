@@ -6,6 +6,9 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/malla_curricular.dart';
 import '../models/malla_import_review.dart';
 import '../models/malla_multimodal_review.dart';
+import 'malla_write_coordinator.dart';
+
+export 'malla_write_coordinator.dart';
 
 class MallaMultimodalValidationException implements Exception {
   const MallaMultimodalValidationException(this.message);
@@ -26,6 +29,114 @@ class MallaMultimodalIntegrityException extends FormatException {
 
   final bool fileNameMismatch;
   final List<String> differencePaths;
+}
+
+enum MallaCertificationWriteStatus { rejected, unverified, uncertain }
+
+// El resultado no coincide con la escritura, aunque la respuesta es legible.
+// Las ausencias, duplicados y demás fallos de integridad siguen siendo errores.
+class _MallaDecisionMismatch extends FormatException {
+  const _MallaDecisionMismatch(super.message);
+}
+
+class MallaCertificationWriteException extends FormatException {
+  MallaCertificationWriteException(this.status, this.cause)
+    : super(
+        cause is FormatException
+            ? cause.message
+            : 'No se pudo verificar el resultado de la revisión.',
+      );
+
+  final MallaCertificationWriteStatus status;
+  final Object cause;
+}
+
+/// Compara el resultado esperado con una lectura separada. Para atribuir una
+/// discrepancia a una escritura concreta hace falta versionado transaccional.
+class MallaCertificationSnapshot {
+  MallaCertificationSnapshot(MallaImportReview review)
+    : _certifications = {
+        for (final certification in review.certifications)
+          certification.id: (
+            decision: certification.decision,
+            memberships: {
+              for (final item in certification.memberships)
+                item.courseId: item.decision,
+            },
+          ),
+      };
+
+  final Map<
+    String,
+    ({
+      MallaProposalDecision decision,
+      Map<String, MallaProposalDecision> memberships,
+    })
+  >
+  _certifications;
+
+  void expectCertification(String id, MallaProposalDecision decision) {
+    final memberships = _certifications[id]!.memberships;
+    if (decision == MallaProposalDecision.rejected) {
+      memberships.updateAll((_, _) => MallaProposalDecision.rejected);
+    }
+    _certifications[id] = (decision: decision, memberships: memberships);
+  }
+
+  void expectMembership(
+    String id,
+    String courseId,
+    MallaProposalDecision decision,
+  ) {
+    _certifications[id]!.memberships[courseId] = decision;
+  }
+
+  void verify(MallaImportReview review, {bool compareDecisions = true}) {
+    var decisionMismatch = false;
+    if (compareDecisions &&
+        review.certifications.length != _certifications.length) {
+      throw const FormatException('Difieren las certificaciones de la malla.');
+    }
+    for (final entry in _certifications.entries) {
+      final matches = review.certifications.where(
+        (item) => item.id == entry.key,
+      );
+      if (matches.length != 1) {
+        throw const FormatException(
+          'Hay una certificación ausente o duplicada.',
+        );
+      }
+      final certification = matches.single;
+      final expected = entry.value;
+      if (compareDecisions &&
+          certification.memberships.length != expected.memberships.length) {
+        throw const FormatException(
+          'Difieren las asociaciones de la certificación.',
+        );
+      }
+      if (compareDecisions && certification.decision != expected.decision) {
+        decisionMismatch = true;
+      }
+      for (final membership in expected.memberships.entries) {
+        final matches = certification.memberships.where(
+          (item) => item.courseId == membership.key,
+        );
+        if (matches.length != 1) {
+          throw const FormatException(
+            'Hay una asociación de certificación ausente o duplicada.',
+          );
+        }
+        if (compareDecisions && matches.single.decision != membership.value) {
+          decisionMismatch = true;
+        }
+      }
+    }
+    if (decisionMismatch) {
+      throw const _MallaDecisionMismatch(
+        'Difiere el estado esperado de la certificación o sus asociaciones.',
+      );
+    }
+  }
 }
 
 class MallaCertificationBatchSelection {
@@ -93,6 +204,7 @@ class MallaMultimodalPersistenceRepository {
     MallaMultimodalPersistenceConfig config =
         MallaMultimodalPersistenceConfig.environment,
     MallaMultimodalPersistenceCodec? codec,
+    MallaWriteCoordinator? writeCoordinator,
   }) => MallaMultimodalPersistenceRepository._(
     rpc,
     uidProvider,
@@ -100,6 +212,7 @@ class MallaMultimodalPersistenceRepository {
     supabaseProjectRef,
     config,
     codec ?? const MallaMultimodalPersistenceCodec(),
+    writeCoordinator ?? MallaWriteCoordinator.shared,
   );
 
   MallaMultimodalPersistenceRepository._(
@@ -109,6 +222,7 @@ class MallaMultimodalPersistenceRepository {
     this._supabaseProjectRef,
     this.config,
     this._codec,
+    this.writeCoordinator,
   );
 
   final MallaMultimodalRpcClient _rpc;
@@ -117,9 +231,49 @@ class MallaMultimodalPersistenceRepository {
   final String _supabaseProjectRef;
   final MallaMultimodalPersistenceCodec _codec;
   final MallaMultimodalPersistenceConfig config;
-  bool _saving = false;
-  bool _managingReview = false;
-  bool _deleting = false;
+  final MallaWriteCoordinator writeCoordinator;
+
+  MallaWriteKey _writeKey(String uid, String mallaId) => (
+    project: '${_firebaseProjectIdProvider()}/$_supabaseProjectRef',
+    uid: uid,
+    mallaId: mallaId,
+  );
+
+  MallaWritePhase? writePhase(String mallaId) {
+    final uid = _uidProvider();
+    return uid == null
+        ? null
+        : writeCoordinator.operationFor(_writeKey(uid, mallaId))?.phase;
+  }
+
+  bool requiresRefresh(MallaImportReview review) {
+    final uid = _uidProvider();
+    return uid != null &&
+        writeCoordinator.requiresRefresh(
+          _writeKey(uid, review.malla.id),
+          review,
+        );
+  }
+
+  void _requireFreshReview(MallaImportReview? review) {
+    if (review != null && requiresRefresh(review)) {
+      throw StateError('Recarga la malla antes de editarla.');
+    }
+  }
+
+  Future<T> runCurriculumWrite<T>(
+    String uid,
+    String mallaId,
+    Future<T> Function() action,
+  ) async {
+    _ensureSession(uid);
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
+    try {
+      return await action();
+    } finally {
+      writeCoordinator.finish(operation);
+    }
+  }
 
   bool get enabled => config.allows(
     firebaseProjectId: _firebaseProjectIdProvider(),
@@ -128,10 +282,7 @@ class MallaMultimodalPersistenceRepository {
 
   Future<MallaImportReview> confirm(MallaImportReview review) async {
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una importación multimodal en curso.');
-    }
-    _saving = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, ''));
     try {
       final expectedPayload = _codec.encode(review);
       final expectedFileName = _codec.normalizeFileName(
@@ -163,15 +314,137 @@ class MallaMultimodalPersistenceRepository {
           differencePaths: differencePaths,
         );
       }
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
     } finally {
-      _saving = false;
+      writeCoordinator.finish(operation);
     }
   }
 
-  Future<MallaImportReview?> load() async {
+  Future<MallaImportReview?> load({String? expectedMallaId}) async {
     final uid = _requireEnabledUid();
-    return _loadFor(uid);
+    final stamp = writeCoordinator.readStamp;
+    final saved = await _loadFor(uid);
+    if (saved == null) return null;
+    if (expectedMallaId != null && saved.malla.id != expectedMallaId) {
+      throw const FormatException('La lectura devolvió una malla diferente.');
+    }
+    final operation = writeCoordinator.operationFor(
+      _writeKey(uid, saved.malla.id),
+    );
+    if (operation != null) {
+      _validateCertificationRead(saved);
+      try {
+        writeCoordinator.reconcile(operation, saved, stamp);
+      } on _MallaDecisionMismatch {
+        // La vista puede mostrar lo leído. El coordinador conserva la operación.
+      }
+    }
+    writeCoordinator.stampRead(saved, stamp);
+    return saved;
+  }
+
+  MallaCertificationWriteException _reviewWriteFailure(
+    Object error, {
+    required MallaWriteOperation operation,
+    required bool acknowledged,
+  }) {
+    // SQLSTATE de rechazo explícito devuelto por la RPC. Errores de red,
+    // respuestas inválidas y errores de infraestructura quedan indeterminados.
+    const rejectionCodes = {
+      '22023',
+      '42501',
+      'P0002',
+      '23503',
+      '23505',
+      '23514',
+    };
+    final failure = MallaCertificationWriteException(
+      acknowledged
+          ? MallaCertificationWriteStatus.unverified
+          : error is PostgrestException && rejectionCodes.contains(error.code)
+          ? MallaCertificationWriteStatus.rejected
+          : MallaCertificationWriteStatus.uncertain,
+      error,
+    );
+    switch (failure.status) {
+      case MallaCertificationWriteStatus.rejected:
+        break;
+      case MallaCertificationWriteStatus.unverified:
+        writeCoordinator.defer(operation, MallaWritePhase.unverified);
+      case MallaCertificationWriteStatus.uncertain:
+        writeCoordinator.defer(operation, MallaWritePhase.uncertain);
+    }
+    return failure;
+  }
+
+  void _validateCertificationRead(MallaImportReview review) {
+    MallaCertificationSnapshot(review).verify(review);
+    final courses = review.malla.ramos.map((course) => course.id).toSet();
+    if (courses.isEmpty || courses.length != review.malla.ramos.length) {
+      throw const FormatException(
+        'La malla contiene asignaturas ausentes o duplicadas.',
+      );
+    }
+    for (final certification in review.certifications) {
+      for (final membership in certification.memberships) {
+        if (!courses.contains(membership.courseId) ||
+            (membership.decision == MallaProposalDecision.accepted &&
+                certification.decision != MallaProposalDecision.accepted)) {
+          throw const FormatException(
+            'La malla contiene una asociación incoherente.',
+          );
+        }
+      }
+    }
+  }
+
+  MallaCertificationProposal _verifyCertificationDecision(
+    MallaImportReview review,
+    String id,
+    MallaProposalDecision decision,
+  ) {
+    final matches = review.certifications.where((item) => item.id == id);
+    if (matches.length != 1) {
+      throw const FormatException(
+        'La certificación actualizada no está disponible o está duplicada.',
+      );
+    }
+    if (matches.single.decision != decision) {
+      throw const _MallaDecisionMismatch(
+        'El estado leído de la certificación difiere del esperado.',
+      );
+    }
+    return matches.single;
+  }
+
+  void _verifyMembershipDecision(
+    MallaImportReview review,
+    String certificationId,
+    String courseId,
+    MallaProposalDecision decision,
+  ) {
+    final certifications = review.certifications.where(
+      (item) => item.id == certificationId,
+    );
+    if (certifications.length != 1) {
+      throw const FormatException(
+        'La certificación actualizada no está disponible.',
+      );
+    }
+    final matches = certifications.single.memberships.where(
+      (item) => item.courseId == courseId,
+    );
+    if (matches.length != 1) {
+      throw const FormatException(
+        'La asociación de certificación no está disponible o está duplicada.',
+      );
+    }
+    if (matches.single.decision != decision) {
+      throw const _MallaDecisionMismatch(
+        'La decisión de la membresía no quedó reflejada en la malla.',
+      );
+    }
   }
 
   Future<MallaImportReview> confirmRelationshipBatch({
@@ -179,6 +452,7 @@ class MallaMultimodalPersistenceRepository {
     List<MallaPrerequisiteProposal> prerequisites = const [],
     List<MallaCertificationBatchSelection> certifications = const [],
   }) async {
+    _requireFreshReview(review);
     final mallaId = review.malla.id;
     if (mallaId.isEmpty) {
       throw ArgumentError('La malla guardada no es válida.');
@@ -196,6 +470,7 @@ class MallaMultimodalPersistenceRepository {
     }
     final certificationIds = <String>{};
     final membershipKeys = <String>{};
+    final certificationSnapshot = MallaCertificationSnapshot(review);
     for (final selection in certifications) {
       final certification = selection.certification;
       if (!review.certifications.contains(certification) ||
@@ -220,15 +495,56 @@ class MallaMultimodalPersistenceRepository {
           selection.memberships.isEmpty) {
         throw ArgumentError('El lote de certificación no contiene cambios.');
       }
+      certificationSnapshot.expectCertification(
+        certification.id,
+        MallaProposalDecision.accepted,
+      );
+      for (final membership in selection.memberships) {
+        certificationSnapshot.expectMembership(
+          certification.id,
+          membership.courseId,
+          MallaProposalDecision.accepted,
+        );
+      }
     }
     if (prerequisites.isEmpty && certifications.isEmpty) {
       throw ArgumentError('Selecciona al menos una relación sugerida.');
     }
-    final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
+    void validateRead(MallaImportReview saved) {
+      var prerequisiteMismatch = false;
+      for (final proposal in prerequisites) {
+        final matches = saved.prerequisites.where(
+          (item) =>
+              item.courseId == proposal.courseId &&
+              item.requiresCourseId == proposal.requiresCourseId,
+        );
+        if (matches.length != 1) {
+          throw const FormatException(
+            'Hay un prerrequisito agrupado ausente o duplicado.',
+          );
+        }
+        if (matches.single.decision != MallaProposalDecision.accepted) {
+          prerequisiteMismatch = true;
+        }
+      }
+      if (certifications.isNotEmpty) _validateCertificationRead(saved);
+      certificationSnapshot.verify(
+        saved,
+        compareDecisions: certifications.isNotEmpty,
+      );
+      if (prerequisiteMismatch) {
+        throw const _MallaDecisionMismatch(
+          'Un prerrequisito agrupado no quedó confirmado.',
+        );
+      }
     }
-    _managingReview = true;
+
+    final uid = _requireEnabledUid();
+    final operation = writeCoordinator.begin(
+      _writeKey(uid, mallaId),
+      validateRead: validateRead,
+    );
+    var acknowledged = false;
     try {
       final result = await _rpc.invoke('gestionar_revision_malla_multimodal', {
         'p_expected_uid': uid,
@@ -266,8 +582,9 @@ class MallaMultimodalPersistenceRepository {
           'pending_items': <dynamic>[],
         },
       });
+      acknowledged = result is Map && result['malla_id']?.toString() == mallaId;
       _ensureSession(uid);
-      if (result is! Map || result['malla_id']?.toString() != mallaId) {
+      if (!acknowledged) {
         throw const FormatException(
           'Supabase no confirmó la gestión agrupada de relaciones.',
         );
@@ -278,45 +595,101 @@ class MallaMultimodalPersistenceRepository {
           'No se pudo recuperar la malla después de la confirmación agrupada.',
         );
       }
-      for (final proposal in prerequisites) {
-        final matches = saved.prerequisites.where(
-          (item) =>
-              item.courseId == proposal.courseId &&
-              item.requiresCourseId == proposal.requiresCourseId &&
-              item.decision == MallaProposalDecision.accepted,
-        );
-        if (matches.length != 1) {
-          throw const FormatException(
-            'Un prerrequisito agrupado no quedó confirmado.',
-          );
-        }
-      }
-      for (final selection in certifications) {
-        final matches = saved.certifications.where(
-          (item) => item.id == selection.certification.id,
-        );
-        if (matches.length != 1 ||
-            matches.single.decision != MallaProposalDecision.accepted) {
-          throw const FormatException(
-            'Una certificación agrupada no quedó confirmada.',
-          );
-        }
-        for (final membership in selection.memberships) {
-          final membershipMatches = matches.single.memberships.where(
-            (item) =>
-                item.courseId == membership.courseId &&
-                item.decision == MallaProposalDecision.accepted,
-          );
-          if (membershipMatches.length != 1) {
-            throw const FormatException(
-              'Una membresía agrupada no quedó confirmada.',
-            );
-          }
-        }
-      }
+      validateRead(saved);
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
+    } catch (error) {
+      if (certifications.isEmpty) rethrow;
+      throw _reviewWriteFailure(
+        error,
+        acknowledged: acknowledged,
+        operation: operation,
+      );
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
+    }
+  }
+
+  Future<MallaImportReview> decideCertification({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  }) async {
+    _requireFreshReview(review);
+    if (decision != MallaProposalDecision.accepted &&
+        decision != MallaProposalDecision.rejected) {
+      throw ArgumentError(
+        'Solo se puede confirmar o rechazar una certificación.',
+      );
+    }
+    if (mallaId.isEmpty || certificationId.isEmpty) {
+      throw ArgumentError('La certificación está incompleta.');
+    }
+    final uid = _requireEnabledUid();
+    final expected = review == null
+        ? null
+        : (MallaCertificationSnapshot(review)
+            ..expectCertification(certificationId, decision));
+    void validateRead(MallaImportReview saved) {
+      _validateCertificationRead(saved);
+      expected?.verify(saved);
+      final certification = _verifyCertificationDecision(
+        saved,
+        certificationId,
+        decision,
+      );
+      if (decision == MallaProposalDecision.rejected &&
+          certification.memberships.any((item) => item.decision != decision)) {
+        throw const _MallaDecisionMismatch(
+          'El descarte de las asociaciones aún no se ha verificado.',
+        );
+      }
+    }
+
+    final operation = writeCoordinator.begin(
+      _writeKey(uid, mallaId),
+      validateRead: validateRead,
+    );
+    var acknowledged = false;
+    try {
+      final result = await _rpc.invoke('gestionar_revision_malla_multimodal', {
+        'p_expected_uid': uid,
+        'p_malla_id': mallaId,
+        'p_cambios': {
+          'prerequisites': <dynamic>[],
+          'certifications': [
+            {'id': certificationId, 'decision': decision.name},
+          ],
+          'memberships': <dynamic>[],
+          'academic_requirements': <dynamic>[],
+          'pending_items': <dynamic>[],
+        },
+      });
+      acknowledged = result is Map && result['malla_id']?.toString() == mallaId;
+      _ensureSession(uid);
+      if (!acknowledged) {
+        throw const FormatException(
+          'Supabase no confirmó la gestión de la certificación.',
+        );
+      }
+      final saved = await _loadFor(uid);
+      if (saved == null || saved.malla.id != mallaId) {
+        throw const FormatException(
+          'No se pudo recuperar la malla después de la decisión.',
+        );
+      }
+      validateRead(saved);
+      writeCoordinator.finish(operation, verified: saved);
+      return saved;
+    } catch (error) {
+      throw _reviewWriteFailure(
+        error,
+        acknowledged: acknowledged,
+        operation: operation,
+      );
+    } finally {
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -336,10 +709,7 @@ class MallaMultimodalPersistenceRepository {
       throw ArgumentError('La relación de prerrequisito está incompleta.');
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
-    }
-    _managingReview = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
     try {
       final result = await _rpc.invoke('gestionar_revision_malla_multimodal', {
         'p_expected_uid': uid,
@@ -383,9 +753,10 @@ class MallaMultimodalPersistenceRepository {
           'La decisión del prerrequisito no quedó reflejada en la malla.',
         );
       }
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -394,7 +765,9 @@ class MallaMultimodalPersistenceRepository {
     required String certificationId,
     required String courseId,
     required MallaProposalDecision decision,
+    MallaImportReview? review,
   }) async {
+    _requireFreshReview(review);
     if (decision != MallaProposalDecision.accepted &&
         decision != MallaProposalDecision.rejected) {
       throw ArgumentError('Solo se puede confirmar o rechazar una membresía.');
@@ -403,10 +776,21 @@ class MallaMultimodalPersistenceRepository {
       throw ArgumentError('La membresía de certificación está incompleta.');
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
+    final expected = review == null
+        ? null
+        : (MallaCertificationSnapshot(review)
+            ..expectMembership(certificationId, courseId, decision));
+    void validateRead(MallaImportReview saved) {
+      _validateCertificationRead(saved);
+      expected?.verify(saved);
+      _verifyMembershipDecision(saved, certificationId, courseId, decision);
     }
-    _managingReview = true;
+
+    final operation = writeCoordinator.begin(
+      _writeKey(uid, mallaId),
+      validateRead: validateRead,
+    );
+    var acknowledged = false;
     try {
       final result = await _rpc.invoke('gestionar_revision_malla_multimodal', {
         'p_expected_uid': uid,
@@ -425,8 +809,9 @@ class MallaMultimodalPersistenceRepository {
           'pending_items': <dynamic>[],
         },
       });
+      acknowledged = result is Map && result['malla_id']?.toString() == mallaId;
       _ensureSession(uid);
-      if (result is! Map || result['malla_id']?.toString() != mallaId) {
+      if (!acknowledged) {
         throw const FormatException(
           'Supabase no confirmó la gestión de la membresía.',
         );
@@ -437,25 +822,17 @@ class MallaMultimodalPersistenceRepository {
           'No se pudo recuperar la malla después de la decisión.',
         );
       }
-      final certifications = saved.certifications.where(
-        (item) => item.id == certificationId,
-      );
-      if (certifications.length != 1) {
-        throw const FormatException(
-          'La certificación actualizada no está disponible.',
-        );
-      }
-      final matches = certifications.single.memberships.where(
-        (item) => item.courseId == courseId && item.decision == decision,
-      );
-      if (matches.length != 1) {
-        throw const FormatException(
-          'La decisión de la membresía no quedó reflejada en la malla.',
-        );
-      }
+      validateRead(saved);
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
+    } catch (error) {
+      throw _reviewWriteFailure(
+        error,
+        acknowledged: acknowledged,
+        operation: operation,
+      );
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -482,10 +859,7 @@ class MallaMultimodalPersistenceRepository {
       );
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
-    }
-    _managingReview = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
     try {
       final result = await _rpc.invoke('gestionar_revision_malla_multimodal', {
         'p_expected_uid': uid,
@@ -527,9 +901,10 @@ class MallaMultimodalPersistenceRepository {
           'La decisión del requisito no quedó reflejada en la malla.',
         );
       }
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -541,10 +916,7 @@ class MallaMultimodalPersistenceRepository {
       throw ArgumentError('La asignatura que se confirmará está incompleta.');
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
-    }
-    _managingReview = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
     try {
       final result = await _rpc.invoke('confirmar_ramo_sin_codigo_malla', {
         'p_expected_uid': uid,
@@ -570,9 +942,10 @@ class MallaMultimodalPersistenceRepository {
           'La confirmación sin código no quedó reflejada en la malla.',
         );
       }
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -598,10 +971,7 @@ class MallaMultimodalPersistenceRepository {
       throw ArgumentError('El nivel mínimo debe estar entre 1 y 30.');
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una decisión de revisión en curso.');
-    }
-    _managingReview = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
     try {
       final result = await _rpc.invoke('editar_requisito_academico_malla', {
         'p_expected_uid': uid,
@@ -645,9 +1015,10 @@ class MallaMultimodalPersistenceRepository {
           'La edición alteró datos protegidos o no quedó pendiente de revisión.',
         );
       }
+      writeCoordinator.finish(operation, verified: saved);
       return saved;
     } finally {
-      _managingReview = false;
+      writeCoordinator.finish(operation);
     }
   }
 
@@ -664,10 +1035,7 @@ class MallaMultimodalPersistenceRepository {
       throw ArgumentError('La malla que se eliminará no es válida.');
     }
     final uid = _requireEnabledUid();
-    if (_saving || _managingReview || _deleting) {
-      throw StateError('Ya hay una operación de malla en curso.');
-    }
-    _deleting = true;
+    final operation = writeCoordinator.begin(_writeKey(uid, mallaId));
     try {
       final result = await _rpc.invoke('eliminar_malla_curricular_confirmada', {
         'p_expected_uid': uid,
@@ -691,7 +1059,7 @@ class MallaMultimodalPersistenceRepository {
         if (error.code != 'P0002') rethrow;
       }
     } finally {
-      _deleting = false;
+      writeCoordinator.finish(operation);
     }
   }
 

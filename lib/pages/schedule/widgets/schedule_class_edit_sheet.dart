@@ -116,10 +116,7 @@ class _ScheduleClassEditSheetState extends State<_ScheduleClassEditSheet> {
   /// - 24 horas
   /// - 12 horas
   String _displayTime(TimeOfDay value) {
-    return MaterialLocalizations.of(context).formatTimeOfDay(
-      value,
-      alwaysUse24HourFormat: _timeFormatService.use24HourFormat(context),
-    );
+    return _timeFormatService.formatTime(context, value);
   }
 
   /// Formato interno.
@@ -190,22 +187,12 @@ class _ScheduleClassEditSheetState extends State<_ScheduleClassEditSheet> {
   Future<void> _chooseStartTime() async {
     HapticFeedback.selectionClick();
 
-    final bool usar24Horas = _timeFormatService.use24HourFormat(context);
-
-    final TimeOfDay? result = await showTimePicker(
+    final TimeOfDay? result = await _timeFormatService.pickTime(
       context: context,
       initialTime: _startTime,
       helpText: widget.spanish ? 'Hora de inicio' : 'Start time',
       cancelText: widget.spanish ? 'Cancelar' : 'Cancel',
       confirmText: widget.spanish ? 'Aceptar' : 'OK',
-      builder: (pickerContext, child) {
-        final MediaQueryData mediaQuery = MediaQuery.of(pickerContext);
-
-        return MediaQuery(
-          data: mediaQuery.copyWith(alwaysUse24HourFormat: usar24Horas),
-          child: child!,
-        );
-      },
     );
 
     if (result == null || !mounted) {
@@ -221,22 +208,12 @@ class _ScheduleClassEditSheetState extends State<_ScheduleClassEditSheet> {
   Future<void> _chooseEndTime() async {
     HapticFeedback.selectionClick();
 
-    final bool usar24Horas = _timeFormatService.use24HourFormat(context);
-
-    final TimeOfDay? result = await showTimePicker(
+    final TimeOfDay? result = await _timeFormatService.pickTime(
       context: context,
       initialTime: _endTime,
       helpText: widget.spanish ? 'Hora de término' : 'End time',
       cancelText: widget.spanish ? 'Cancelar' : 'Cancel',
       confirmText: widget.spanish ? 'Aceptar' : 'OK',
-      builder: (pickerContext, child) {
-        final MediaQueryData mediaQuery = MediaQuery.of(pickerContext);
-
-        return MediaQuery(
-          data: mediaQuery.copyWith(alwaysUse24HourFormat: usar24Horas),
-          child: child!,
-        );
-      },
     );
 
     if (result == null || !mounted) {
@@ -521,9 +498,6 @@ class _ScheduleClassEditSheetState extends State<_ScheduleClassEditSheet> {
               TextField(
                 controller: _roomController,
                 textInputAction: TextInputAction.done,
-                onTapOutside: (_) {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                },
                 decoration: InputDecoration(
                   hintText: widget.spanish ? 'Opcional' : 'Optional',
                   prefixIcon: const Icon(

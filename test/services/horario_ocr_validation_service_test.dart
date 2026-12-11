@@ -4,6 +4,9 @@ import 'dart:typed_data';
 
 import 'package:eduflow_ai/models/horario_ocr_result.dart';
 import 'package:eduflow_ai/services/horario_ocr_extraction_service.dart';
+import 'package:eduflow_ai/services/horario_ocr_attempt.dart';
+import 'package:eduflow_ai/core/auth/session_controller.dart';
+import 'package:eduflow_ai/services/horario_ocr_failure.dart';
 import 'package:eduflow_ai/services/horario_ocr_document_service.dart';
 import 'package:eduflow_ai/services/horario_ocr_validation_service.dart';
 import 'package:eduflow_ai/services/ocr_document_service.dart';
@@ -210,6 +213,7 @@ void main() {
       final service = HorarioOcrDocumentService(
         documents: documents,
         extraction: extractor,
+        coordinator: _testCoordinator(),
       );
       final file = OcrPickedFile(
         name: 'horario.pdf',
@@ -226,6 +230,49 @@ void main() {
       expect(extractor.calls, 1);
     },
   );
+
+  for (final (label, json) in [
+    ('vacío', ''),
+    ('malformado', '{"private":"persona@example.com"'),
+    ('lista', '[]'),
+    ('sin asignaturas', '{}'),
+  ]) {
+    test('clasifica JSON $label y limpia el temporal', () async {
+      final documents = _FakeDocumentGateway();
+      final service = HorarioOcrDocumentService(
+        documents: documents,
+        coordinator: _testCoordinator(),
+        extraction: HorarioOcrExtractionService(
+          visionGateway: _FakeVisionGateway(),
+          modelClient: _FakeModelClient(json),
+        ),
+      );
+      await expectLater(
+        service.extract(
+          OcrPickedFile(
+            name: 'horario.pdf',
+            bytes: Uint8List.fromList([1, 2, 3]),
+            mimeType: 'application/pdf',
+            sizeBytes: 3,
+          ),
+        ),
+        throwsA(
+          isA<HorarioOcrFailure>().having(
+            (failure) => failure.toSafeLog(),
+            'diagnóstico',
+            {
+              'stage': 'validation',
+              'provider': 'local',
+              'category': 'invalidResponse',
+              'code': 'invalid_response',
+              'retryable': true,
+            },
+          ),
+        ),
+      );
+      expect(documents.deletedPaths, ['fake/horario.pdf']);
+    });
+  }
 
   test('el prompt exige revisión, evidencia y sesiones no recurrentes', () {
     final prompt = FirebaseHorarioOcrModelClient.buildPrompt({
@@ -304,11 +351,19 @@ String _date(DateTime value) =>
     '${value.month.toString().padLeft(2, '0')}-'
     '${value.day.toString().padLeft(2, '0')}';
 
+HorarioOcrCoordinator _testCoordinator() => HorarioOcrCoordinator(
+  captureSession: () => const SessionTicket(uid: 'test', generation: 0),
+  isCurrentSession: (_) => true,
+);
+
 class _FakeVisionGateway implements HorarioOcrVisionGateway {
   int calls = 0;
 
   @override
-  Future<HorarioOcrVisionResponse> extract(OcrDocumentResult upload) async {
+  Future<HorarioOcrVisionResponse> extract(
+    OcrDocumentResult upload, {
+    HorarioOcrAttempt? attempt,
+  }) async {
     calls++;
     return const HorarioOcrVisionResponse(
       documentHash: 'fake-hash',
@@ -336,8 +391,9 @@ class _FakeModelClient implements HorarioOcrModelClient {
 
   @override
   Future<HorarioOcrModelResponse> extract(
-    HorarioOcrModelRequest request,
-  ) async {
+    HorarioOcrModelRequest request, {
+    HorarioOcrAttempt? attempt,
+  }) async {
     calls++;
     lastRequest = request;
     return HorarioOcrModelResponse(json: json);
@@ -388,6 +444,7 @@ class _FakeExtractor implements HorarioOcrExtractor {
   Future<HorarioOcrRunOutcome> extractWithDiagnostics({
     required OcrDocumentResult upload,
     required OcrPickedFile originalFile,
+    HorarioOcrAttempt? attempt,
   }) async {
     calls++;
     return HorarioOcrRunOutcome(

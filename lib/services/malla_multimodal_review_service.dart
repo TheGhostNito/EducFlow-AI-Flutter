@@ -9,6 +9,8 @@ import '../models/malla_curricular.dart';
 import '../models/malla_multimodal_review.dart';
 import 'ai_failure_diagnostics.dart';
 import 'ai_service.dart';
+import 'gemini_autorizado.dart';
+import 'malla_documento_depurado.dart';
 import 'ocr_file_picker_service.dart';
 
 typedef MallaMultimodalLogger = void Function(
@@ -38,12 +40,16 @@ class MallaMultimodalModelRequest {
     required this.mimeType,
     required this.visionPayload,
     required this.candidates,
+    this.copiaRevisada = false,
+    this.documentoAcademico,
   });
 
   final Uint8List bytes;
   final String mimeType;
   final Map<String, dynamic> visionPayload;
   final List<Map<String, Object?>> candidates;
+  final bool copiaRevisada;
+  final List<List<int>>? documentoAcademico;
 }
 
 class MallaMultimodalModelResponse {
@@ -241,16 +247,17 @@ class MallaMultimodalSafeError {
 }
 
 class FirebaseMallaMultimodalModelClient implements MallaMultimodalModelClient {
-  FirebaseMallaMultimodalModelClient({GenerativeModel? model})
-    : _model = model ?? _createModel();
+  FirebaseMallaMultimodalModelClient({this.model});
 
-  final GenerativeModel _model;
+  final GenerativeModel? model;
 
   static const int multimodalMaxOutputTokens = 12288;
 
-  static GenerativeModel _createModel() =>
-      FirebaseAI.googleAI().generativeModel(
+  static GenerativeModel _createModel({List<List<int>>? documentoAcademico}) =>
+      crearModeloGemini(
         model: AiService.modelName,
+        operacion: OperacionGemini.malla,
+        documentoAcademico: documentoAcademico,
         generationConfig: _generationConfig,
         systemInstruction: Content.system(systemInstructionText),
       );
@@ -279,18 +286,20 @@ No elimines información de Vision. Devuelve únicamente JSON conforme al esquem
   Future<MallaMultimodalModelResponse> review(
     MallaMultimodalModelRequest request,
   ) async {
-    final prompt = buildAcademicPrompt(
-      candidates: request.candidates,
-      visionPayload: request.visionPayload,
-    );
+    final documento = request.documentoAcademico;
+    if (documento == null &&
+        !esDocumentoGeminiPiloto(OperacionGemini.malla, request.bytes)) {
+      throw const FormatException('Se requiere la representación de la malla.');
+    }
     late final GenerateContentResponse response;
     try {
-      response = await _model.generateContent([
-        Content.multi([
-          InlineDataPart(request.mimeType, request.bytes),
-          TextPart(prompt),
-        ]),
-      ]);
+      response = await (model ?? _createModel(documentoAcademico: documento))
+          .generateContent([
+            if (documento == null)
+              Content.multi([InlineDataPart(request.mimeType, request.bytes)])
+            else
+              Content.text('Revisar referencias de la malla'),
+          ]);
     } catch (error) {
       throw MallaMultimodalClientException(
         stage: 'generate_content',
@@ -731,8 +740,19 @@ class MallaMultimodalReviewService {
     required OcrPickedFile file,
     required Map<String, dynamic> visionPayload,
     required MallaCurricular visionResult,
+    bool documentoOriginal = false,
   }) async {
     final documentHash = sha256.convert(file.bytes).toString();
+    if (documentoOriginal &&
+        documentHash != huellasDocumentosGeminiPiloto[OperacionGemini.malla]) {
+      return _reviewOriginal(
+        uid,
+        file,
+        visionPayload,
+        visionResult,
+        documentHash,
+      );
+    }
     final key = _cacheKey(uid, documentHash);
     final stopwatch = Stopwatch()..start();
     var stage = 'cache_lookup';
@@ -747,6 +767,7 @@ class MallaMultimodalReviewService {
           model: AiService.modelName,
           processorVersion: processorVersion,
           documentHash: documentHash,
+          copiaRevisada: file.copiaRevisada,
         );
         _logger('malla_multimodal_cache_hit', {
           'model': AiService.modelName,
@@ -785,6 +806,7 @@ class MallaMultimodalReviewService {
         MallaMultimodalModelRequest(
           bytes: file.bytes,
           mimeType: file.mimeType,
+          copiaRevisada: file.copiaRevisada,
           visionPayload: visionPayload,
           candidates: [
             for (final course in visionResult.ramos)
@@ -818,6 +840,7 @@ class MallaMultimodalReviewService {
         model: AiService.modelName,
         processorVersion: processorVersion,
         documentHash: documentHash,
+        copiaRevisada: file.copiaRevisada,
       );
       try {
         await _cache.write(key, jsonEncode(review.toJson()));
@@ -932,6 +955,109 @@ class MallaMultimodalReviewService {
     }
   }
 
+  Future<MallaMultimodalReviewOutcome> _reviewOriginal(
+    String uid,
+    OcrPickedFile file,
+    Map<String, dynamic> visionPayload,
+    MallaCurricular visionResult,
+    String documentHash,
+  ) async {
+    const version = 'malla-documento-depurado-v1';
+    final reloj = Stopwatch()..start();
+    final representacion = await MallaDocumentoDepurado.preparar(
+      bytes: file.bytes,
+      mime: file.mimeType,
+      malla: visionResult,
+      vision: visionPayload,
+    );
+    final filas = representacion.filas;
+    final huella = sha256.convert(utf8.encode(jsonEncode(filas)));
+    final key = _cacheKey(uid, '$version:$documentHash:$huella');
+    Object? respuesta;
+    var cacheHit = false;
+    var enviado = false;
+    MallaMultimodalModelResponse? modelo;
+    if (filas.isNotEmpty) {
+      try {
+        final previa = await _cache.read(key);
+        if (previa != null) {
+          respuesta = _indicesRelaciones(previa, filas.length);
+          cacheHit = true;
+        }
+      } catch (_) {
+        // Un fallo de la caché no impide revisar las propuestas locales.
+      }
+      if (!cacheHit) {
+        try {
+          enviado = true;
+          modelo = await _client.review(
+            MallaMultimodalModelRequest(
+              bytes: Uint8List(0),
+              mimeType: '',
+              candidates: const [],
+              visionPayload: const {},
+              documentoAcademico: filas,
+            ),
+          );
+          if (!modelo.truncated) {
+            respuesta = _indicesRelaciones(modelo.json, filas.length);
+            await _cache.write(key, jsonEncode(respuesta));
+          }
+        } catch (_) {
+          // Las relaciones detectadas siguen en la revisión aunque Gemini falle.
+        }
+      }
+    }
+    return MallaMultimodalReviewOutcome(
+      review: representacion.restaurar(
+        respuesta,
+        hash: documentHash,
+        modelo: AiService.modelName,
+        version: version,
+      ),
+      cacheHit: cacheHit,
+      diagnostics: MallaMultimodalDiagnostics(
+        status: cacheHit
+            ? 'cache_hit'
+            : respuesta != null
+            ? 'completed'
+            : 'fallback_to_vision',
+        geminiRequestExecuted: enviado,
+        successful: respuesta != null,
+        cacheHit: cacheHit,
+        fallbackToVision: respuesta == null,
+        elapsedMilliseconds: reloj.elapsedMilliseconds,
+        provider: 'gemini_developer_api',
+        model: AiService.modelName,
+        stage: 'document_layout',
+        structuredOutput: true,
+        promptTokens: modelo?.promptTokens,
+        outputTokens: modelo?.outputTokens,
+        totalTokens: modelo?.totalTokens,
+        finishReason: modelo?.finishReason,
+        truncated: modelo?.truncated,
+      ),
+    );
+  }
+
+  static Map<String, List<int>> _indicesRelaciones(String json, int max) {
+    final respuesta = jsonDecode(json);
+    if (respuesta case {
+      'supported': final List apoyadas,
+      'uncertain': List(),
+    }) {
+      return {
+        'supported': apoyadas
+            .whereType<int>()
+            .where((i) => i >= 0 && i < max)
+            .toSet()
+            .toList(),
+        'uncertain': const [],
+      };
+    }
+    throw const FormatException('La revisión de referencias no es válida.');
+  }
+
   static String _cacheKey(String uid, String documentHash) {
     final identity = sha256
         .convert(
@@ -974,6 +1100,7 @@ class MallaMultimodalReviewValidator {
     required String model,
     required String processorVersion,
     required String documentHash,
+    bool copiaRevisada = false,
   }) {
     if (raw is! Map) {
       throw const FormatException('La revisión Gemini no contiene un objeto.');
@@ -1039,6 +1166,21 @@ class MallaMultimodalReviewValidator {
     final coursesById = {
       for (final course in visionResult.ramos) course.id: course,
     };
+    final idsPorCodigo = <String, String>{};
+    if (copiaRevisada ||
+        documentHash == huellasDocumentosGeminiPiloto[OperacionGemini.malla]) {
+      final ambiguos = <String>{};
+      for (final ramo in visionResult.ramos) {
+        final codigo = _normalizedCode(ramo.codigo);
+        if (codigo == null || ambiguos.contains(codigo)) continue;
+        if (idsPorCodigo.containsKey(codigo)) {
+          idsPorCodigo.remove(codigo);
+          ambiguos.add(codigo);
+        } else {
+          idsPorCodigo[codigo] = ramo.id;
+        }
+      }
+    }
     final knownCodes = <String>{};
     final knownNames = <String>{};
     for (final course in visionResult.ramos) {
@@ -1063,7 +1205,8 @@ class MallaMultimodalReviewValidator {
     final reviewedIds = <String>{};
     for (final value in _list(root['courseReviews']).take(500)) {
       final item = _map(value);
-      final id = _text(item['courseId']);
+      final referencia = _text(item['courseId']);
+      final id = idsPorCodigo[_normalizedCode(referencia)] ?? referencia;
       if (id == null || !validIds.contains(id)) {
         issues.add('unknown_course_reference');
         continue;
@@ -1225,7 +1368,8 @@ class MallaMultimodalReviewValidator {
       final reference = _text(rawReference);
       if (reference == null) return null;
       if (validIds.contains(reference)) return reference;
-      return proposalReferences[reference];
+      return idsPorCodigo[_normalizedCode(reference)] ??
+          proposalReferences[reference];
     }
 
     final prerequisites = <MallaPrerequisiteReview>[];

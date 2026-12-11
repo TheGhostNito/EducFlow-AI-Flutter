@@ -1,14 +1,19 @@
 class BackendConfig {
   const BackendConfig._();
 
+  static const _testing =
+      String.fromEnvironment('EDUFLOW_APP_ENVIRONMENT') == 'testing';
+
   static const supabaseUrl = String.fromEnvironment(
     'EDUFLOW_SUPABASE_URL',
-    defaultValue: 'https://ubjmdfwkjgblnjgmufpc.supabase.co',
+    defaultValue: _testing ? '' : 'https://ubjmdfwkjgblnjgmufpc.supabase.co',
   );
 
   static const supabasePublishableKey = String.fromEnvironment(
     'EDUFLOW_SUPABASE_PUBLISHABLE_KEY',
-    defaultValue: 'sb_publishable_DmUj02VfZSkZOzoR11oq5A_TumX6rfA',
+    defaultValue: _testing
+        ? ''
+        : 'sb_publishable_DmUj02VfZSkZOzoR11oq5A_TumX6rfA',
   );
 
   static String get supabaseProjectRef {

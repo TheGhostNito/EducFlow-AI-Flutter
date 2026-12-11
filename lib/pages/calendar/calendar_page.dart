@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:ionicons/ionicons.dart';
@@ -89,6 +91,8 @@ class _CalendarPageState extends State<CalendarPage> {
   bool _cargando = true;
   bool _error = false;
   bool _initialEvaluationHandled = false;
+  int _generacionDatos = 0;
+  Completer<void>? _recargaVisible;
 
   bool _calendarioExpandido = false;
 
@@ -129,6 +133,7 @@ class _CalendarPageState extends State<CalendarPage> {
 
   @override
   void dispose() {
+    _recargaVisible?.complete();
     _translationService.removeListener(_actualizarPantalla);
 
     _timeFormatService.removeListener(_actualizarPantalla);
@@ -177,7 +182,9 @@ class _CalendarPageState extends State<CalendarPage> {
   // =========================================================
 
   Future<void> _cargarDatos({bool silencioso = false}) async {
-    if (!silencioso && mounted) {
+    final generacion = ++_generacionDatos;
+    final mostrarEstado = !silencioso || _cargando || _error;
+    if (mostrarEstado) {
       setState(() {
         _cargando = true;
         _error = false;
@@ -201,6 +208,7 @@ class _CalendarPageState extends State<CalendarPage> {
         _tareasService.obtenerTodas(),
         _evaluacionesService.obtenerTodas(),
       ]);
+      if (!_cargaVigente(generacion)) return;
 
       final asignaturas = resultados[1] as List<Asignatura>;
       final bool requiereDatosAcademicos = asignaturas.any(
@@ -221,7 +229,7 @@ class _CalendarPageState extends State<CalendarPage> {
         sesiones = const [];
       }
 
-      if (!mounted) {
+      if (!_cargaVigente(generacion)) {
         return;
       }
 
@@ -234,27 +242,37 @@ class _CalendarPageState extends State<CalendarPage> {
         _evaluaciones = resultados[3] as List<Evaluacion>;
         _error = false;
       });
-      _scheduleInitialEvaluationDetail();
+      _scheduleInitialEvaluationDetail(generacion);
     } catch (_) {
-      if (!mounted) {
-        return;
-      }
-
-      if (!silencioso) {
+      if (_cargaVigente(generacion) && mostrarEstado) {
         setState(() {
           _error = true;
         });
       }
     } finally {
-      if (mounted && !silencioso) {
-        setState(() {
-          _cargando = false;
-        });
+      if (_cargaVigente(generacion)) {
+        if (mostrarEstado) setState(() => _cargando = false);
+        _recargaVisible?.complete();
+        _recargaVisible = null;
       }
     }
   }
 
-  void _scheduleInitialEvaluationDetail() {
+  bool _cargaVigente(int generacion) =>
+      mounted && generacion == _generacionDatos;
+
+  void _aplicarEscritura(VoidCallback actualizar) {
+    // Invalida las lecturas previas al confirmar el cambio local, antes de recargar.
+    _generacionDatos++;
+    setState(actualizar);
+  }
+
+  void _enfocarFecha(DateTime fecha) {
+    _fechaSeleccionada = _normalizarFecha(fecha);
+    _mesVisible = DateTime(fecha.year, fecha.month, 1);
+  }
+
+  void _scheduleInitialEvaluationDetail(int generacion) {
     if (_initialEvaluationHandled) return;
     final Evaluacion? evaluation = findEvaluationForInitialDetail(
       _evaluaciones,
@@ -271,12 +289,14 @@ class _CalendarPageState extends State<CalendarPage> {
       );
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _abrirEvaluacionCalendario(evaluation);
+      if (_cargaVigente(generacion)) _abrirEvaluacionCalendario(evaluation);
     });
   }
 
-  Future<void> _refrescar() async {
-    await _cargarDatos(silencioso: true);
+  Future<void> _refrescar() {
+    final recarga = _recargaVisible ??= Completer<void>();
+    unawaited(_cargarDatos(silencioso: true));
+    return recarga.future;
   }
 
   // =========================================================
@@ -294,7 +314,7 @@ class _CalendarPageState extends State<CalendarPage> {
   DateTime _inicioSemana(DateTime fecha) {
     final DateTime limpia = _normalizarFecha(fecha);
 
-    return limpia.subtract(Duration(days: limpia.weekday - 1));
+    return DateUtils.addDaysToDate(limpia, 1 - limpia.weekday);
   }
 
   List<DateTime> get _diasSemanaVisible {
@@ -302,7 +322,7 @@ class _CalendarPageState extends State<CalendarPage> {
 
     return List<DateTime>.generate(
       7,
-      (index) => inicio.add(Duration(days: index)),
+      (index) => DateUtils.addDaysToDate(inicio, index),
     );
   }
 
@@ -317,17 +337,12 @@ class _CalendarPageState extends State<CalendarPage> {
 
     final DateTime primeraVisible = _inicioSemana(primerDia);
 
-    final int diasHastaDomingo = 7 - ultimoDia.weekday;
-
-    final DateTime ultimaVisible = ultimoDia.add(
-      Duration(days: diasHastaDomingo),
-    );
-
-    final int total = ultimaVisible.difference(primeraVisible).inDays + 1;
+    final int total =
+        primerDia.weekday - 1 + ultimoDia.day + (7 - ultimoDia.weekday);
 
     return List<DateTime>.generate(
       total,
-      (index) => primeraVisible.add(Duration(days: index)),
+      (index) => DateUtils.addDaysToDate(primeraVisible, index),
     );
   }
 
@@ -1221,25 +1236,21 @@ class _CalendarPageState extends State<CalendarPage> {
         return;
       }
 
-      Navigator.of(context, rootNavigator: true).pop();
-
-      await _cargarDatos(silencioso: true);
-
-      if (!mounted) {
-        return;
-      }
-
       // Mantiene al usuario dentro de la misma semana visual y
       // selecciona el nuevo día del bloque si fue modificado.
       final DateTime lunes = _inicioSemana(_fechaSeleccionada);
-      final DateTime nuevaFecha = lunes.add(
-        Duration(days: _ordenDiaHorario(editado.dia) - 1),
-      );
-
-      setState(() {
-        _fechaSeleccionada = _normalizarFecha(nuevaFecha);
-        _mesVisible = DateTime(nuevaFecha.year, nuevaFecha.month, 1);
+      _aplicarEscritura(() {
+        _asignaturas = [
+          for (final asignatura in _asignaturas)
+            asignatura.id == actualizada.id ? actualizada : asignatura,
+        ];
+        _enfocarFecha(
+          DateUtils.addDaysToDate(lunes, _ordenDiaHorario(editado.dia) - 1),
+        );
       });
+      Navigator.of(context, rootNavigator: true).pop();
+      await _cargarDatos(silencioso: true);
+      if (!mounted) return;
 
       HapticFeedback.mediumImpact();
 
@@ -1360,7 +1371,7 @@ class _CalendarPageState extends State<CalendarPage> {
     }
 
     try {
-      await _evaluacionesService.crear(
+      final creada = await _evaluacionesService.crear(
         titulo: result.title,
         asignaturaId: result.subjectId,
         fecha: result.date,
@@ -1374,16 +1385,18 @@ class _CalendarPageState extends State<CalendarPage> {
         return;
       }
 
+      _aplicarEscritura(() {
+        _evaluaciones = [
+          ..._evaluaciones.where((item) => item.id != creada.id),
+          creada,
+        ];
+        _enfocarFecha(creada.fecha);
+      });
       await _cargarDatos(silencioso: true);
 
       if (!mounted) {
         return;
       }
-
-      setState(() {
-        _fechaSeleccionada = _normalizarFecha(result.date);
-        _mesVisible = DateTime(result.date.year, result.date.month, 1);
-      });
 
       HapticFeedback.mediumImpact();
 
@@ -1468,16 +1481,18 @@ class _CalendarPageState extends State<CalendarPage> {
         return;
       }
 
+      _aplicarEscritura(() {
+        _evaluaciones = [
+          for (final item in _evaluaciones)
+            item.id == actualizada.id ? actualizada : item,
+        ];
+        _enfocarFecha(actualizada.fecha);
+      });
       await _cargarDatos(silencioso: true);
 
       if (!mounted) {
         return;
       }
-
-      setState(() {
-        _fechaSeleccionada = _normalizarFecha(result.date);
-        _mesVisible = DateTime(result.date.year, result.date.month, 1);
-      });
 
       HapticFeedback.mediumImpact();
 
@@ -1559,6 +1574,11 @@ class _CalendarPageState extends State<CalendarPage> {
         return;
       }
 
+      _aplicarEscritura(() {
+        _evaluaciones = _evaluaciones
+            .where((item) => item.id != evaluacion.id)
+            .toList();
+      });
       await _cargarDatos(silencioso: true);
 
       if (!mounted) {
@@ -1658,26 +1678,23 @@ class _CalendarPageState extends State<CalendarPage> {
         limpiarHoraEntrega: result.dueTime == null,
       );
 
-      await _tareasService.actualizar(actualizada);
+      final guardada = await _tareasService.actualizar(actualizada);
 
       if (!mounted) {
         return;
       }
 
+      _aplicarEscritura(() {
+        _tareas = [
+          for (final item in _tareas) item.id == guardada.id ? guardada : item,
+        ];
+        final fecha = guardada.fechaEntrega;
+        if (fecha != null) _enfocarFecha(fecha);
+      });
       await _cargarDatos(silencioso: true);
 
       if (!mounted) {
         return;
-      }
-
-      final DateTime? nuevaFecha = result.dueDate;
-
-      if (nuevaFecha != null) {
-        setState(() {
-          _fechaSeleccionada = _normalizarFecha(nuevaFecha);
-
-          _mesVisible = DateTime(nuevaFecha.year, nuevaFecha.month, 1);
-        });
       }
 
       HapticFeedback.mediumImpact();
@@ -1752,7 +1769,15 @@ class _CalendarPageState extends State<CalendarPage> {
     }
 
     try {
-      await _tareasService.eliminar(tarea.id);
+      await _tareasService.eliminar(
+        tarea.id,
+        alConfirmar: () {
+          if (!mounted) return;
+          _aplicarEscritura(() {
+            _tareas = _tareas.where((item) => item.id != tarea.id).toList();
+          });
+        },
+      );
 
       if (!mounted) {
         return;
@@ -1800,7 +1825,7 @@ class _CalendarPageState extends State<CalendarPage> {
     }
 
     try {
-      await _tareasService.crear(
+      final creada = await _tareasService.crear(
         titulo: result.title,
         descripcion: result.description,
         asignaturaId: result.subjectId,
@@ -1813,23 +1838,15 @@ class _CalendarPageState extends State<CalendarPage> {
         return;
       }
 
+      _aplicarEscritura(() {
+        _tareas = [..._tareas.where((item) => item.id != creada.id), creada];
+        final fecha = creada.fechaEntrega;
+        if (fecha != null) _enfocarFecha(fecha);
+      });
       await _cargarDatos(silencioso: true);
 
       if (!mounted) {
         return;
-      }
-
-      // Si el usuario cambió la fecha dentro
-      // del formulario, llevamos el calendario
-      // directamente a esa nueva fecha.
-      final DateTime? fechaCreada = result.dueDate;
-
-      if (fechaCreada != null) {
-        setState(() {
-          _fechaSeleccionada = _normalizarFecha(fechaCreada);
-
-          _mesVisible = DateTime(fechaCreada.year, fechaCreada.month, 1);
-        });
       }
 
       HapticFeedback.mediumImpact();
@@ -2107,20 +2124,25 @@ class _CalendarPageState extends State<CalendarPage> {
             curve: Curves.easeOutCubic,
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 220),
-              child: GridView.builder(
+              child: KeyedSubtree(
                 key: ValueKey(_calendarioExpandido),
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: dias.length,
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 7,
-                  crossAxisSpacing: 3,
-                  mainAxisSpacing: 3,
-                  childAspectRatio: 1,
+                child: GridView.builder(
+                  // El cambio de período debe pintar su estado inicial desde
+                  // el primer frame, incluso si comparte fechas limítrofes.
+                  key: ValueKey((_mesVisible, dias.first)),
+                  primary: false,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: dias.length,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 7,
+                    crossAxisSpacing: 3,
+                    mainAxisSpacing: 3,
+                    childAspectRatio: 1,
+                  ),
+                  itemBuilder: (context, index) =>
+                      _buildDay(dias[index], oscuro),
                 ),
-                itemBuilder: (context, index) {
-                  return _buildDay(dias[index], oscuro);
-                },
               ),
             ),
           ),
@@ -2279,6 +2301,7 @@ class _CalendarPageState extends State<CalendarPage> {
     final List<_CalendarItem> items = _elementosFecha(fecha);
 
     return AppPressable(
+      key: ValueKey(fecha),
       scale: 0.88,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,

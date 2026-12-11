@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
 
@@ -10,11 +11,15 @@ class OcrPdfPreview extends StatefulWidget {
     required this.bytes,
     required this.sourceName,
     required this.spanish,
+    this.height = 360,
+    this.errorMessage,
   });
 
   final Uint8List bytes;
   final String sourceName;
   final bool spanish;
+  final double height;
+  final String? errorMessage;
 
   @override
   State<OcrPdfPreview> createState() => _OcrPdfPreviewState();
@@ -26,11 +31,30 @@ class _OcrPdfPreviewState extends State<OcrPdfPreview> {
   int _pageCount = 0;
   bool _ready = false;
   bool _failed = false;
+  Timer? _limiteCarga;
+
+  @override
+  void initState() {
+    super.initState();
+    if (kIsWeb) {
+      _limiteCarga = Timer(
+        const Duration(seconds: 15),
+        () => _setLoadResult(false),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _limiteCarga?.cancel();
+    super.dispose();
+  }
 
   String _t(String es, String en) => widget.spanish ? es : en;
 
   void _setReady(PdfDocument document) {
     if (!mounted) return;
+    _limiteCarga?.cancel();
     setState(() {
       _pageCount = document.pages.length;
       _page = _controller.pageNumber ?? 1;
@@ -46,6 +70,7 @@ class _OcrPdfPreviewState extends State<OcrPdfPreview> {
 
   void _setLoadResult(bool succeeded) {
     if (!mounted || succeeded || _failed) return;
+    _limiteCarga?.cancel();
     setState(() {
       _ready = false;
       _failed = true;
@@ -111,44 +136,47 @@ class _OcrPdfPreviewState extends State<OcrPdfPreview> {
           borderRadius: BorderRadius.circular(12),
           child: SizedBox(
             key: const Key('malla-pdf-preview'),
-            height: 360,
-            child: PdfViewer.data(
-              widget.bytes,
-              key: ValueKey(widget.sourceName),
-              sourceName: widget.sourceName,
-              controller: _controller,
-              params: PdfViewerParams(
-                backgroundColor: background,
-                margin: 10,
-                sizeDelegateProvider: const PdfViewerSizeDelegateProviderSmart(
-                  maxScale: 6,
-                  maxPagesVisible: 2,
-                ),
-                onViewerReady: (document, _) => _setReady(document),
-                onPageChanged: _setPage,
-                onGeneralTap: _handleGeneralTap,
-                onDocumentLoadFinished: (_, succeeded) =>
-                    _setLoadResult(succeeded),
-                loadingBannerBuilder: (_, _, _) => Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.hourglass_top_rounded,
-                        color: Color(0xFF5B5FEF),
-                        size: 30,
+            height: widget.height,
+            child: _failed
+                ? _fallback(theme)
+                : PdfViewer.data(
+                    widget.bytes,
+                    key: ValueKey(widget.sourceName),
+                    sourceName: widget.sourceName,
+                    controller: _controller,
+                    params: PdfViewerParams(
+                      backgroundColor: background,
+                      margin: 10,
+                      sizeDelegateProvider:
+                          const PdfViewerSizeDelegateProviderSmart(
+                            maxScale: 6,
+                            maxPagesVisible: 2,
+                          ),
+                      onViewerReady: (document, _) => _setReady(document),
+                      onPageChanged: _setPage,
+                      onGeneralTap: _handleGeneralTap,
+                      onDocumentLoadFinished: (_, succeeded) =>
+                          _setLoadResult(succeeded),
+                      loadingBannerBuilder: (_, _, _) => Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.hourglass_top_rounded,
+                              color: Color(0xFF5B5FEF),
+                              size: 30,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _t('Cargando páginas…', 'Loading pages…'),
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
                       ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _t('Cargando páginas…', 'Loading pages…'),
-                        style: theme.textTheme.bodySmall,
-                      ),
-                    ],
+                      errorBannerBuilder: (_, _, _, _) => _fallback(theme),
+                    ),
                   ),
-                ),
-                errorBannerBuilder: (_, _, _, _) => _fallback(theme),
-              ),
-            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -236,10 +264,11 @@ class _OcrPdfPreviewState extends State<OcrPdfPreview> {
               ),
               const SizedBox(height: 10),
               Text(
-                _t(
-                  'No pudimos mostrar las páginas, pero el PDF sigue listo para analizar.',
-                  'We could not display the pages, but the PDF is still ready to analyze.',
-                ),
+                widget.errorMessage ??
+                    _t(
+                      'No pudimos mostrar las páginas, pero el PDF sigue listo para analizar.',
+                      'We could not display the pages, but the PDF is still ready to analyze.',
+                    ),
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium,
               ),

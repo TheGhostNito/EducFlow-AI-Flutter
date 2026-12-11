@@ -9,8 +9,12 @@ abstract interface class PlanEstudioPersistence {
 }
 
 abstract interface class PlanEstudioStatusReader {
-  Future<Set<String>> obtenerIdsPlanesGuardados();
+  Future<Map<String, EstadoGuardadoPlan>> obtenerEstadoPlanes(
+    Iterable<PlanEstudioPropuesto> planes,
+  );
 }
+
+enum EstadoGuardadoPlan { parcial, completo }
 
 class PlanEstudioPersistenceException implements Exception {
   const PlanEstudioPersistenceException({
@@ -38,30 +42,49 @@ class PlanEstudioService
   final Map<String, Future<ResultadoGuardadoPlanEstudio>> _operaciones = {};
 
   @override
-  Future<Set<String>> obtenerIdsPlanesGuardados() async {
+  Future<Map<String, EstadoGuardadoPlan>> obtenerEstadoPlanes(
+    Iterable<PlanEstudioPropuesto> planes,
+  ) async {
     final tareas = await _tareasService.obtenerTodas();
-    return tareas
+    final marcadores = tareas
         .map((tarea) => tarea.descripcion ?? '')
-        .expand(_extraerIdentificadoresPlan)
+        .expand(_extraerMarcadores)
         .toSet();
+    final estados = <String, EstadoGuardadoPlan>{};
+    for (final plan in planes) {
+      final registradas = plan.sesiones
+          .where(
+            (sesion) => marcadores.contains(marcadorSesion(plan.id, sesion.id)),
+          )
+          .length;
+      if (registradas > 0) {
+        estados[plan.id] = registradas == plan.sesiones.length
+            ? EstadoGuardadoPlan.completo
+            : EstadoGuardadoPlan.parcial;
+      }
+    }
+    return estados;
   }
 
   @override
   Future<ResultadoGuardadoPlanEstudio> guardar(PlanEstudioPropuesto plan) {
-    final existente = _operaciones[plan.id];
+    final uid = _tareasService.capturarUid();
+    final clave = '$uid:${plan.id}';
+    final existente = _operaciones[clave];
     if (existente != null) return existente;
 
-    final operacion = _guardarInterno(plan);
-    _operaciones[plan.id] = operacion;
+    final operacion = _guardarInterno(plan, uid);
+    _operaciones[clave] = operacion;
     return operacion.whenComplete(() {
-      if (identical(_operaciones[plan.id], operacion)) {
-        _operaciones.remove(plan.id);
+      if (identical(_operaciones[clave], operacion)) {
+        _operaciones.remove(clave);
       }
     });
   }
 
   Future<ResultadoGuardadoPlanEstudio> _guardarInterno(
     PlanEstudioPropuesto plan,
+    String uid,
   ) async {
     if (plan.id.trim().isEmpty || plan.sesiones.isEmpty) {
       throw ArgumentError('El plan debe contener sesiones identificables.');
@@ -84,6 +107,7 @@ class PlanEstudioService
         }
 
         await _tareasService.crear(
+          uidEsperado: uid,
           titulo: 'Estudio: ${sesion.titulo}',
           descripcion: _descripcion(plan, sesion, marcador),
           asignaturaId: plan.asignaturaId,
@@ -115,16 +139,6 @@ class PlanEstudioService
         .allMatches(descripcion);
     for (final match in matches) {
       yield match.group(0)!;
-    }
-  }
-
-  static Iterable<String> _extraerIdentificadoresPlan(
-    String descripcion,
-  ) sync* {
-    final matches = RegExp(r'\[EDUFLOW_PLAN_ESTUDIO:([^:\]\r\n]+):[^\]\r\n]+\]')
-        .allMatches(descripcion);
-    for (final match in matches) {
-      yield match.group(1)!;
     }
   }
 

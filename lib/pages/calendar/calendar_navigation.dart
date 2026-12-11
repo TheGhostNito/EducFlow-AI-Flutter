@@ -24,7 +24,11 @@ CalendarNavigationResult navigateCalendar({
   );
 
   if (mode == CalendarViewMode.semana) {
-    final DateTime next = selected.add(Duration(days: 7 * direction));
+    final DateTime next = DateTime(
+      selected.year,
+      selected.month,
+      selected.day + 7 * direction,
+    );
     return CalendarNavigationResult(
       selectedDate: next,
       visibleMonth: DateTime(next.year, next.month, 1),

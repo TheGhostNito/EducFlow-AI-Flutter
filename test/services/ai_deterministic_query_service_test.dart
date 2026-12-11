@@ -74,6 +74,52 @@ void main() {
     );
   });
 
+  test(
+    'notas y acciones tienen prioridad sobre palabras de calendario',
+    () async {
+      final service = AiDeterministicQueryService(
+        loadSubjects: () async => [subject],
+        loadEvaluations: () async =>
+            throw StateError('Ruta equivocada a evaluaciones'),
+        loadTasks: () async => throw StateError('Ruta equivocada a tareas'),
+      );
+      for (final query in [
+        '¿Qué nota saqué en mi última evaluación?',
+        '¿Cuál es mi promedio en Matemáticas con el examen?',
+        'What grade did I get on the exam?',
+        '¿Cuánto me saqué en la prueba?',
+      ]) {
+        expect(
+          service.classify(query),
+          AiDeterministicQueryKind.grades,
+          reason: query,
+        );
+        expect(await service.tryResolve(query), isNull);
+      }
+      for (final query in [
+        'Créame una tarea para mañana',
+        'Agrega una tarea de estudio hoy',
+        '¿Puedes registrar una evaluación para hoy?',
+        'Add a task for tomorrow',
+      ]) {
+        expect(
+          service.classify(query),
+          AiDeterministicQueryKind.unsupportedAction,
+          reason: query,
+        );
+        expect(await service.tryResolve(query), isNotNull);
+      }
+      expect(
+        service.classify('¿Qué evaluaciones tengo mañana?'),
+        AiDeterministicQueryKind.upcomingEvaluations,
+      );
+      expect(
+        service.classify('¿Qué es un promedio?'),
+        AiDeterministicQueryKind.gemini,
+      );
+    },
+  );
+
   test('enruta profesor y sala por sus formulaciones naturales', () async {
     final dataScience = Asignatura(
       id: 'ciencia-datos',

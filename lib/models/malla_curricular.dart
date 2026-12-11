@@ -109,7 +109,11 @@ class MallaCurricular {
 /// Acepta las dos estrategias de extracción sin deduplicar los espacios.
 /// Un esquema desconocido falla explícitamente para evitar guardar basura.
 class MallaOcrParser {
-  static MallaCurricular parse(dynamic response, {required String fileName}) {
+  static MallaCurricular parse(
+    dynamic response, {
+    required String fileName,
+    bool permitirSinRamos = false,
+  }) {
     if (response is! Map) {
       throw const FormatException(
         'La respuesta OCR no contiene una malla válida.',
@@ -166,7 +170,7 @@ class MallaOcrParser {
       ]);
       if (items is List) _append(ramos, items, null);
     }
-    if (ramos.isEmpty) {
+    if (ramos.isEmpty && !permitirSinRamos) {
       throw const FormatException(
         'El OCR no detectó asignaturas reconocibles. Revisa el documento o inténtalo de nuevo.',
       );

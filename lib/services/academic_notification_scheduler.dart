@@ -12,6 +12,7 @@ import 'evaluaciones_service.dart';
 import 'notification_service.dart';
 import 'study_plan_task_metadata.dart';
 import 'tareas_service.dart';
+import 'time_format_service.dart';
 import 'translation_service.dart';
 import 'user_preferences_service.dart';
 
@@ -32,6 +33,7 @@ class AcademicNotificationRequest {
     required this.dateTime,
     required this.type,
     required this.payload,
+    this._comparisonBody,
   });
 
   final int id;
@@ -40,6 +42,10 @@ class AcademicNotificationRequest {
   final DateTime dateTime;
   final TipoNotificacionLocal type;
   final String payload;
+  final String? _comparisonBody;
+
+  (String, String, DateTime, TipoNotificacionLocal, String) get _scheduleKey =>
+      (title, _comparisonBody ?? body, dateTime, type, payload);
 }
 
 class AcademicNotificationScheduler with WidgetsBindingObserver {
@@ -47,7 +53,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
     final notificationService = NotificationService.instance;
     return AcademicNotificationScheduler._internal(
       sessionController: SessionController.instance,
-      preferencesService: UserPreferencesService.instance,
+      observeLifecycle: true,
       translationService: TranslationService.instance,
       isSpanish: () => TranslationService.instance.isSpanish,
       loadPreferences: () => UserPreferencesService.instance
@@ -72,7 +78,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
       },
       cancelNotification: notificationService.cancelarNotificacion,
       scheduleNotification: (request) async {
-        await notificationService.programarNotificacion(
+        final scheduled = await notificationService.programarNotificacion(
           id: request.id,
           titulo: request.title,
           cuerpo: request.body,
@@ -80,13 +86,16 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
           tipo: request.type,
           payload: request.payload,
         );
+        if (!scheduled) {
+          throw StateError('No se programó el recordatorio ${request.id}.');
+        }
       },
     );
   }
 
   AcademicNotificationScheduler._internal({
     required this._sessionController,
-    this._preferencesService,
+    this._observeLifecycle = false,
     required this._translationService,
     required this._isSpanish,
     required this._loadPreferences,
@@ -119,13 +128,13 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
     Stream<void> Function()? watchTasks,
     Future<List<Evaluacion>> Function()? loadEvaluations,
     Stream<void> Function()? watchEvaluations,
+    bool Function()? isSpanish,
     Duration syncDelay = const Duration(days: 1),
   }) {
     return AcademicNotificationScheduler._internal(
       sessionController: sessionController,
-      preferencesService: null,
       translationService: null,
-      isSpanish: () => true,
+      isSpanish: isSpanish ?? () => true,
       loadPreferences: loadPreferences ?? () async => UserPreferences.defaults,
       notificationState:
           notificationState ?? () async => EstadoNotificaciones.activadas,
@@ -148,7 +157,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   static const String _payloadPrefix = 'academic|';
 
   final SessionController _sessionController;
-  final UserPreferencesService? _preferencesService;
+  final bool _observeLifecycle;
   final TranslationService? _translationService;
   final bool Function() _isSpanish;
   final Future<UserPreferences> Function() _loadPreferences;
@@ -166,7 +175,8 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   _scheduleNotification;
   final Duration syncDelay;
 
-  bool _watchingPreferences = false;
+  SessionTicket? _scheduledTicket;
+  final _scheduled = <int, AcademicNotificationRequest>{};
 
   StreamSubscription<void>? _subjectsSubscription;
   StreamSubscription<void>? _tasksSubscription;
@@ -192,7 +202,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
 
     _started = true;
 
-    if (_preferencesService != null) WidgetsBinding.instance.addObserver(this);
+    if (_observeLifecycle) WidgetsBinding.instance.addObserver(this);
     _translationService?.addListener(_onLanguageChanged);
     _sessionController.addListener(_onSessionChanged);
     _onSessionChanged();
@@ -218,10 +228,6 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   void _watchUser(SessionTicket? ticket) {
     _debounce?.cancel();
 
-    if (_watchingPreferences) {
-      _preferencesService?.removeListener(_scheduleSync);
-      _watchingPreferences = false;
-    }
     unawaited(_subjectsSubscription?.cancel());
     _subjectsSubscription = null;
     unawaited(_tasksSubscription?.cancel());
@@ -230,7 +236,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
     _evaluationsSubscription = null;
 
     if (ticket == null) {
-      unawaited(_enqueueNotificationWork(_cancelAcademicPending));
+      _enqueueNotificationWork(_cancelAcademicPending).ignore();
       return;
     }
 
@@ -264,11 +270,8 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
       );
     }
 
-    if (_preferencesService != null) {
-      _preferencesService.addListener(_scheduleSync);
-      _watchingPreferences = true;
-    }
-
+    // La pantalla de notificaciones ya llama a syncNow al guardar sus ajustes.
+    // Los cambios de formato horario no disparan operaciones en el adaptador.
     _scheduleSync();
   }
 
@@ -276,7 +279,8 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
     _debounce?.cancel();
 
     _debounce = Timer(syncDelay, () {
-      unawaited(syncNow());
+      // La cola registra el error. Las llamadas explícitas también lo reciben.
+      syncNow().ignore();
     });
   }
 
@@ -301,106 +305,71 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
       return;
     }
 
-    try {
-      final bool spanish = _isSpanish();
-      final UserPreferences userPreferences = await _loadPreferences();
-      if (!isValid()) return;
-
-      final NotificationPreferences preferences = userPreferences.notifications;
-
-      if (!preferences.enabled) {
-        await _cancelAcademicPending(isValid: isValid);
-        return;
-      }
-
-      final EstadoNotificaciones estado = await _notificationState();
-      if (!isValid()) return;
-
-      if (estado != EstadoNotificaciones.activadas) {
-        return;
-      }
-
-      final List<dynamic> resultados = await Future.wait([
-        _loadSubjects(),
-        _loadTasks(),
-        _loadEvaluations(),
-      ]);
-      if (!isValid()) return;
-
-      final List<Asignatura> asignaturas = resultados[0] as List<Asignatura>;
-
-      final List<Tarea> tareas = resultados[1] as List<Tarea>;
-
-      final List<Evaluacion> evaluaciones = resultados[2] as List<Evaluacion>;
-
-      // Primero limpiamos solo las notificaciones académicas
-      // creadas por este scheduler. Las generales/pruebas no
-      // se tocan.
-      await _cancelAcademicPending(isValid: isValid);
-      if (!isValid()) return;
-
-      final DateTime now = DateTime.now();
-
-      if (preferences.classesEnabled) {
-        await _scheduleClasses(
-          asignaturas: asignaturas,
-          now: now,
-          spanish: spanish,
-          leadMinutes: preferences.classLeadMinutes,
-          isValid: isValid,
-        );
-      }
-
-      if (preferences.tasksEnabled) {
-        final _ReminderClock taskClock = _parseReminderClock(
-          preferences.taskReminderTime,
-        );
-
-        await _scheduleTasks(
-          tareas: tareas,
-          asignaturas: asignaturas,
-          now: now,
-          spanish: spanish,
-          reminderHour: taskClock.hour,
-          reminderMinute: taskClock.minute,
-          isValid: isValid,
-        );
-      }
-
-      if (preferences.evaluationsEnabled) {
-        final _ReminderClock evaluationClock = _parseReminderClock(
-          preferences.evaluationReminderTime,
-        );
-
-        await _scheduleEvaluations(
-          evaluaciones: evaluaciones,
-          asignaturas: asignaturas,
-          now: now,
-          spanish: spanish,
-          reminderHour: evaluationClock.hour,
-          reminderMinute: evaluationClock.minute,
-          isValid: isValid,
-        );
-      }
-    } catch (error) {
-      debugPrint(
-        'No se pudieron sincronizar las notificaciones '
-        'académicas: $error',
-      );
+    if (!_sameTicket(_scheduledTicket, ticket)) {
+      _scheduled.clear();
+      _scheduledTicket = ticket;
     }
+    final spanish = _isSpanish();
+    final userPreferences = await _loadPreferences();
+    if (!isValid()) return;
+
+    final preferences = userPreferences.notifications;
+    if (!preferences.enabled) {
+      await _reconcile(const [], isValid: isValid);
+      return;
+    }
+
+    final state = await _notificationState();
+    if (!isValid() || state != EstadoNotificaciones.activadas) return;
+
+    final results = await Future.wait([
+      _loadSubjects(),
+      _loadTasks(),
+      _loadEvaluations(),
+    ]);
+    if (!isValid()) return;
+
+    final subjects = results[0] as List<Asignatura>;
+    final now = DateTime.now();
+    await _reconcile([
+      if (preferences.classesEnabled)
+        ..._classRequests(
+          asignaturas: subjects,
+          now: now,
+          spanish: spanish,
+          timeFormat: userPreferences.timeFormat,
+          leadMinutes: preferences.classLeadMinutes,
+        ),
+      if (preferences.tasksEnabled)
+        ..._taskRequests(
+          tareas: results[1] as List<Tarea>,
+          asignaturas: subjects,
+          now: now,
+          spanish: spanish,
+          clock: _parseReminderClock(preferences.taskReminderTime),
+        ),
+      if (preferences.evaluationsEnabled)
+        ..._evaluationRequests(
+          evaluaciones: results[2] as List<Evaluacion>,
+          asignaturas: subjects,
+          now: now,
+          spanish: spanish,
+          clock: _parseReminderClock(preferences.evaluationReminderTime),
+        ),
+    ], isValid: isValid);
   }
 
   // =========================================================
   // CLASES
   // =========================================================
 
-  Future<void> _scheduleClasses({
+  Iterable<AcademicNotificationRequest> _classRequests({
     required List<Asignatura> asignaturas,
     required DateTime now,
     required bool spanish,
+    required String timeFormat,
     required int leadMinutes,
-    required bool Function() isValid,
-  }) async {
+  }) sync* {
     final DateTime today = DateTime(now.year, now.month, now.day);
 
     for (int dayOffset = 0; dayOffset <= _classHorizonDays; dayOffset++) {
@@ -445,44 +414,37 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
           }
 
           final String room = _classRoom(subject, block);
+          final displayTime = TimeFormatService.instance.formatReminderTime(
+            block.horaInicio,
+            timeFormat,
+            spanish: spanish,
+          );
 
-          final String body;
-
-          if (spanish) {
-            final String roomText = room.toLowerCase().startsWith('sala ')
+          String bodyFor(String time) {
+            final start = spanish ? 'comienza a las' : 'starts at';
+            final event = '${subject.nombre} $start $time';
+            if (room.isEmpty) return time.endsWith('.') ? event : '$event.';
+            final roomLabel = spanish ? 'sala' : 'room';
+            final roomText = room.toLowerCase().startsWith('$roomLabel ')
                 ? room
-                : 'sala $room';
-
-            body = room.isEmpty
-                ? '${subject.nombre} comienza a las ${block.horaInicio}.'
-                : '${subject.nombre} comienza a las ${block.horaInicio} en $roomText.';
-          } else {
-            final String roomText = room.toLowerCase().startsWith('room ')
-                ? room
-                : 'room $room';
-
-            body = room.isEmpty
-                ? '${subject.nombre} starts at ${block.horaInicio}.'
-                : '${subject.nombre} starts at ${block.horaInicio} in $roomText.';
+                : '$roomLabel $room';
+            return "$event ${spanish ? 'en' : 'in'} $roomText.";
           }
 
           final String key =
               'class|${subject.id}|${_dateKey(date)}|$blockIndex';
 
-          if (!isValid()) return;
-          await _scheduleNotification(
-            AcademicNotificationRequest(
-              id: _stableNotificationId(key),
-              title: spanish
-                  ? 'Tu clase comienza pronto'
-                  : 'Your class starts soon',
-              body: body,
-              dateTime: reminder,
-              type: TipoNotificacionLocal.clase,
-              payload: '$_payloadPrefix$key|${block.horaInicio}',
-            ),
+          yield AcademicNotificationRequest(
+            id: _stableNotificationId(key),
+            title: spanish
+                ? 'Tu clase comienza pronto'
+                : 'Your class starts soon',
+            body: bodyFor(displayTime),
+            comparisonBody: bodyFor(block.horaInicio),
+            dateTime: reminder,
+            type: TipoNotificacionLocal.clase,
+            payload: '$_payloadPrefix$key|${block.horaInicio}',
           );
-          if (!isValid()) return;
         }
       }
     }
@@ -492,15 +454,13 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   // TAREAS
   // =========================================================
 
-  Future<void> _scheduleTasks({
+  Iterable<AcademicNotificationRequest> _taskRequests({
     required List<Tarea> tareas,
     required List<Asignatura> asignaturas,
     required DateTime now,
     required bool spanish,
-    required int reminderHour,
-    required int reminderMinute,
-    required bool Function() isValid,
-  }) async {
+    required _ReminderClock clock,
+  }) sync* {
     for (final Tarea task in tareas) {
       if (task.completada) {
         continue;
@@ -522,8 +482,8 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
         dueDay.year,
         dueDay.month,
         dueDay.day,
-        reminderHour,
-        reminderMinute,
+        clock.hour,
+        clock.minute,
       ).subtract(const Duration(days: 1));
 
       if (!reminder.isAfter(now)) {
@@ -543,22 +503,18 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
 
       final String key = 'task|${task.id}';
 
-      if (!isValid()) return;
-      await _scheduleNotification(
-        AcademicNotificationRequest(
-          id: _stableNotificationId(key),
-          title: StudyPlanTaskMetadata.isStudySession(task)
-              ? (spanish
-                    ? 'Sesión de estudio para mañana'
-                    : 'Study session tomorrow')
-              : (spanish ? 'Tarea para mañana' : 'Task due tomorrow'),
-          body: body,
-          dateTime: reminder,
-          type: TipoNotificacionLocal.tarea,
-          payload: '$_payloadPrefix$key',
-        ),
+      yield AcademicNotificationRequest(
+        id: _stableNotificationId(key),
+        title: StudyPlanTaskMetadata.isStudySession(task)
+            ? (spanish
+                  ? 'Sesión de estudio para mañana'
+                  : 'Study session tomorrow')
+            : (spanish ? 'Tarea para mañana' : 'Task due tomorrow'),
+        body: body,
+        dateTime: reminder,
+        type: TipoNotificacionLocal.tarea,
+        payload: '$_payloadPrefix$key',
       );
-      if (!isValid()) return;
     }
   }
 
@@ -566,15 +522,13 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   // EVALUACIONES
   // =========================================================
 
-  Future<void> _scheduleEvaluations({
+  Iterable<AcademicNotificationRequest> _evaluationRequests({
     required List<Evaluacion> evaluaciones,
     required List<Asignatura> asignaturas,
     required DateTime now,
     required bool spanish,
-    required int reminderHour,
-    required int reminderMinute,
-    required bool Function() isValid,
-  }) async {
+    required _ReminderClock clock,
+  }) sync* {
     for (final Evaluacion evaluation in evaluaciones) {
       final DateTime date = DateTime(
         evaluation.fecha.year,
@@ -586,8 +540,8 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
         date.year,
         date.month,
         date.day,
-        reminderHour,
-        reminderMinute,
+        clock.hour,
+        clock.minute,
       ).subtract(const Duration(days: 1));
 
       if (!reminder.isAfter(now)) {
@@ -606,18 +560,14 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
 
       final String key = 'evaluation|${evaluation.id}';
 
-      if (!isValid()) return;
-      await _scheduleNotification(
-        AcademicNotificationRequest(
-          id: _stableNotificationId(key),
-          title: spanish ? 'Evaluación mañana' : 'Evaluation tomorrow',
-          body: body,
-          dateTime: reminder,
-          type: TipoNotificacionLocal.evaluacion,
-          payload: '$_payloadPrefix$key',
-        ),
+      yield AcademicNotificationRequest(
+        id: _stableNotificationId(key),
+        title: spanish ? 'Evaluación mañana' : 'Evaluation tomorrow',
+        body: body,
+        dateTime: reminder,
+        type: TipoNotificacionLocal.evaluacion,
+        payload: '$_payloadPrefix$key',
       );
-      if (!isValid()) return;
     }
   }
 
@@ -625,27 +575,39 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
   // LIMPIEZA
   // =========================================================
 
-  Future<void> _cancelAcademicPending({bool Function()? isValid}) async {
-    try {
-      final pendientes = await _loadPendingNotifications();
-      if (isValid != null && !isValid()) return;
+  Future<void> _cancelAcademicPending() =>
+      _reconcile(const [], isValid: () => true);
 
-      for (final pending in pendientes) {
-        final String payload = pending.payload ?? '';
+  Future<void> _reconcile(
+    List<AcademicNotificationRequest> requests, {
+    required bool Function() isValid,
+  }) async {
+    final desired = {for (final request in requests) request.id: request};
+    final pending = await _loadPendingNotifications();
+    if (!isValid()) return;
 
-        if (!payload.startsWith(_payloadPrefix)) {
-          continue;
-        }
-
-        if (isValid != null && !isValid()) return;
-        await _cancelNotification(pending.id);
-        if (isValid != null && !isValid()) return;
+    // Solo se cancelan recordatorios que dejaron de ser válidos.
+    _scheduled.removeWhere((id, _) => !desired.containsKey(id));
+    for (final item in pending) {
+      if (!isValid()) return;
+      if (item.payload?.startsWith(_payloadPrefix) == true &&
+          !desired.containsKey(item.id)) {
+        await _cancelNotification(item.id);
       }
-    } catch (error) {
-      debugPrint(
-        'No se pudieron limpiar notificaciones '
-        'académicas pendientes: $error',
-      );
+    }
+
+    final pendingPayloads = {for (final item in pending) item.id: item.payload};
+    for (final request in desired.values) {
+      if (!isValid()) return;
+      if (pendingPayloads[request.id] == request.payload &&
+          _scheduled[request.id]?._scheduleKey == request._scheduleKey) {
+        continue;
+      }
+      // Tras un fallo nativo, el estado del ID afectado puede ser incierto.
+      _scheduled.remove(request.id);
+      await _scheduleNotification(request);
+      if (!isValid()) return;
+      _scheduled[request.id] = request;
     }
   }
 
@@ -800,11 +762,7 @@ class AcademicNotificationScheduler with WidgetsBindingObserver {
     _translationService?.removeListener(_onLanguageChanged);
 
     _sessionController.removeListener(_onSessionChanged);
-    if (_watchingPreferences) {
-      _preferencesService?.removeListener(_scheduleSync);
-      _watchingPreferences = false;
-    }
-    if (_preferencesService != null) {
+    if (_observeLifecycle) {
       WidgetsBinding.instance.removeObserver(this);
     }
     await _subjectsSubscription?.cancel();

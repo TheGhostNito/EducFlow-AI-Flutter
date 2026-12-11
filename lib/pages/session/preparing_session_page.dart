@@ -1,4 +1,8 @@
+import 'mantenimiento_page.dart';
+
 import 'package:flutter/material.dart';
+
+import '../../models/contexto_administrativo.dart';
 
 class PreparingSessionPage extends StatelessWidget {
   const PreparingSessionPage({super.key});
@@ -66,10 +70,26 @@ class SessionPreparationErrorPage extends StatefulWidget {
     super.key,
     required this.onRetry,
     required this.onSignOut,
+    this.accessRestricted = false,
+    this.estadoEstudiante,
+    this.maintenance = false,
+    this.maintenanceTitle,
+    this.maintenanceDescription,
+    this.maintenanceStart,
+    this.maintenanceEnd,
+    this.abrirAyuda,
   });
 
   final Future<void> Function() onRetry;
   final Future<void> Function() onSignOut;
+  final bool accessRestricted;
+  final EstadoAccesoEstudiante? estadoEstudiante;
+  final bool maintenance;
+  final String? maintenanceTitle;
+  final String? maintenanceDescription;
+  final DateTime? maintenanceStart;
+  final DateTime? maintenanceEnd;
+  final VoidCallback? abrirAyuda;
 
   @override
   State<SessionPreparationErrorPage> createState() =>
@@ -86,49 +106,119 @@ class _SessionPreparationErrorPageState
     try {
       await action();
     } catch (_) {
+      // La pantalla puede continuar en mantenimiento después de un reintento.
+    } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.maintenance) {
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 470),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: MantenimientoEstudiantil(
+                  titulo: widget.maintenanceTitle,
+                  descripcion: widget.maintenanceDescription,
+                  inicio: widget.maintenanceStart,
+                  fin: widget.maintenanceEnd,
+                  reintentar: widget.onRetry,
+                  cerrarSesion: widget.onSignOut,
+                  abrirAyuda: widget.abrirAyuda,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    final english = Localizations.localeOf(context).languageCode == 'en';
+    final (studentTitle, studentMessage) = switch (widget.estadoEstudiante) {
+      EstadoAccesoEstudiante.bloqueado =>
+        english
+            ? (
+                'Student account blocked',
+                'Access to EducFlow AI is blocked for this account.',
+              )
+            : (
+                'Cuenta de estudiante bloqueada',
+                'El acceso a EducFlow AI está bloqueado para esta cuenta.',
+              ),
+      EstadoAccesoEstudiante.reautenticar =>
+        english
+            ? (
+                'Sign in again',
+                'Your account is active. Sign out and sign in again to continue.',
+              )
+            : (
+                'Vuelve a iniciar sesión',
+                'Tu cuenta está activa. Cierra sesión y vuelve a entrar para continuar.',
+              ),
+      null => (null, null),
+    };
     return Scaffold(
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 430),
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(
-                    Icons.cloud_off_outlined,
+                  Icon(
+                    widget.accessRestricted || studentTitle != null
+                        ? Icons.lock_outline
+                        : Icons.cloud_off_outlined,
                     size: 54,
-                    color: Color(0xFF5B5FEF),
+                    color: const Color(0xFF5B5FEF),
                   ),
                   const SizedBox(height: 20),
-                  const Text(
-                    'No pudimos preparar tu sesión',
+                  Text(
+                    studentTitle ??
+                        (widget.accessRestricted
+                            ? 'Acceso administrativo restringido'
+                            : 'No pudimos preparar tu sesión'),
                     textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
-                    'Revisa tu conexión e inténtalo nuevamente. No necesitas volver a escribir tus credenciales.',
+                  Text(
+                    studentMessage ??
+                        (widget.accessRestricted
+                            ? 'Tu cuenta administrativa no puede abrir el panel en este momento.'
+                            : 'Revisa tu conexión e inténtalo nuevamente. No necesitas volver a escribir tus credenciales.'),
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 24),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton(
-                      onPressed: _busy ? null : () => _run(widget.onRetry),
-                      child: const Text('Reintentar'),
+                  if (widget.estadoEstudiante !=
+                      EstadoAccesoEstudiante.reautenticar)
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: _busy ? null : () => _run(widget.onRetry),
+                        child: Text(
+                          studentTitle != null && english
+                              ? 'Retry'
+                              : 'Reintentar',
+                        ),
+                      ),
                     ),
-                  ),
                   TextButton(
                     onPressed: _busy ? null : () => _run(widget.onSignOut),
-                    child: const Text('Cerrar sesión'),
+                    child: Text(
+                      studentTitle != null && english
+                          ? 'Sign out'
+                          : 'Cerrar sesión',
+                    ),
                   ),
                 ],
               ),

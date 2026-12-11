@@ -242,10 +242,14 @@ class SupabaseAiChatHistoryRepository implements AiChatHistoryRepository {
   }
 
   DateTime _date(Object? value, [DateTime? fallback]) =>
-      DateTime.tryParse(value?.toString() ?? '') ?? fallback ?? _clock();
+      _dateOrNull(value) ?? fallback ?? _clock().toUtc();
 
-  DateTime? _dateOrNull(Object? value) =>
-      value == null ? null : DateTime.tryParse(value.toString());
+  DateTime? _dateOrNull(Object? value) {
+    final parsed = value is DateTime
+        ? value
+        : DateTime.tryParse(value?.toString() ?? '');
+    return parsed?.toUtc();
+  }
 
   Future<AiConversation> _conversation(
     String uid,

@@ -1,22 +1,28 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'user_preferences_service.dart';
 
 enum TimeFormatPreference { system, h24, h12 }
 
 class TimeFormatService extends ChangeNotifier with WidgetsBindingObserver {
-  TimeFormatService._() : _persistTimeFormat = _persistProductionTimeFormat;
+  TimeFormatService._()
+    : _preferencesOverride = null,
+      _persistTimeFormat = _persistProductionTimeFormat;
 
   @visibleForTesting
   TimeFormatService.forTesting(
-    Future<void> Function(String timeFormat) persistTimeFormat,
-  ) : _persistTimeFormat = persistTimeFormat;
+    Future<void> Function(String timeFormat) persistTimeFormat, {
+    UserPreferencesService? preferencesService,
+  }) : _preferencesOverride = preferencesService,
+       _persistTimeFormat = persistTimeFormat;
 
   static final TimeFormatService instance = TimeFormatService._();
 
+  final UserPreferencesService? _preferencesOverride;
   UserPreferencesService get _userPreferencesService =>
-      UserPreferencesService.instance;
+      _preferencesOverride ?? UserPreferencesService.instance;
   final Future<void> Function(String timeFormat) _persistTimeFormat;
 
   static Future<void> _persistProductionTimeFormat(String timeFormat) {
@@ -84,19 +90,11 @@ class TimeFormatService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void applyUserPreference(String timeFormat, {bool notify = true}) {
-    final TimeFormatPreference newPreference = switch (timeFormat) {
-      '24h' => TimeFormatPreference.h24,
-      '12h' => TimeFormatPreference.h12,
-      _ => TimeFormatPreference.system,
-    };
+    final TimeFormatPreference newPreference = _fromStorage(timeFormat);
     final bool changed = _preference != newPreference;
     _stateVersion += 1;
     _savingPreference = false;
     _preference = newPreference;
-    if (_preference == TimeFormatPreference.system) {
-      _systemUses24Hours =
-          WidgetsBinding.instance.platformDispatcher.alwaysUse24HourFormat;
-    }
     if (notify && changed) {
       notifyListeners();
     }
@@ -183,32 +181,120 @@ class TimeFormatService extends ChangeNotifier with WidgetsBindingObserver {
   // FORMATO ACTUAL
   // =========================================================
 
-  bool use24HourFormat(BuildContext context) {
-    switch (_preference) {
-      case TimeFormatPreference.h24:
-        return true;
+  static TimeFormatPreference _fromStorage(String value) => switch (value) {
+    '24h' => TimeFormatPreference.h24,
+    '12h' => TimeFormatPreference.h12,
+    _ => TimeFormatPreference.system,
+  };
 
-      case TimeFormatPreference.h12:
-        return false;
+  bool _uses24Hours(TimeFormatPreference preference) => switch (preference) {
+    TimeFormatPreference.h24 => true,
+    TimeFormatPreference.h12 => false,
+    TimeFormatPreference.system => _systemUses24Hours,
+  };
 
-      case TimeFormatPreference.system:
-        return _systemUses24Hours;
-    }
-  }
+  Widget applyToMediaQuery(Widget child) => ListenableBuilder(
+    listenable: this,
+    child: child,
+    builder: (context, child) => MediaQuery(
+      data: MediaQuery.of(context)
+          .copyWith(alwaysUse24HourFormat: _uses24Hours(_preference)),
+      child: child!,
+    ),
+  );
 
   // =========================================================
   // MOSTRAR HH:mm
   // =========================================================
 
   String formatStoredTime(BuildContext context, String value) {
-    final TimeOfDay? time = _parseStoredTime(value);
+    final time = _parseStoredTime(value);
+    return time == null ? value : formatTime(context, time);
+  }
 
-    if (time == null) {
-      return value;
-    }
+  String formatTime(
+    BuildContext context,
+    TimeOfDay time, {
+    TimeFormatPreference? preference,
+  }) {
+    // Los textos dependen del formato efectivo publicado por la aplicación.
+    MediaQuery.maybeAlwaysUse24HourFormatOf(context);
+    return _formatClock(
+      time,
+      use24Hours: _uses24Hours(preference ?? _preference),
+      spanish: Localizations.localeOf(context).languageCode == 'es',
+    );
+  }
 
-    return MaterialLocalizations.of(context)
-        .formatTimeOfDay(time, alwaysUse24HourFormat: use24HourFormat(context));
+  String formatInstant(BuildContext context, DateTime instant) =>
+      formatTime(context, TimeOfDay.fromDateTime(instant.toLocal()));
+
+  String formatReminderTime(
+    String value,
+    String preference, {
+    required bool spanish,
+  }) {
+    final time = _parseStoredTime(value);
+    return time == null
+        ? value
+        : _formatClock(
+            time,
+            use24Hours: _uses24Hours(_fromStorage(preference)),
+            spanish: spanish,
+          );
+  }
+
+  static String _formatClock(
+    TimeOfDay time, {
+    required bool use24Hours,
+    required bool spanish,
+  }) {
+    final minute = time.minute.toString().padLeft(2, '0');
+    if (use24Hours) return '${time.hour.toString().padLeft(2, '0')}:$minute';
+    final hour = time.hourOfPeriod == 0 ? 12 : time.hourOfPeriod;
+    final period = switch ((spanish, time.period)) {
+      (true, DayPeriod.am) => 'a.m.',
+      (true, DayPeriod.pm) => 'p.m.',
+      (false, DayPeriod.am) => 'AM',
+      (false, DayPeriod.pm) => 'PM',
+    };
+    return '$hour:$minute $period';
+  }
+
+  Future<TimeOfDay?> pickTime({
+    required BuildContext context,
+    required TimeOfDay initialTime,
+    String? helpText,
+    String? cancelText,
+    String? confirmText,
+  }) {
+    final use24Hours = _uses24Hours(_preference);
+    return showTimePicker(
+      context: context,
+      initialTime: initialTime,
+      helpText: helpText,
+      cancelText: cancelText,
+      confirmText: confirmText,
+      builder: (context, child) {
+        final picker = MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(alwaysUse24HourFormat: use24Hours),
+          child: child!,
+        );
+        final locale = Localizations.localeOf(context);
+        // El selector usa el patrón regional cuando el indicador vale false.
+        // La variante es_US ofrece AM/PM con controles en español.
+        if (!use24Hours && locale.languageCode == 'es') {
+          return Localizations.override(
+            context: context,
+            locale: const Locale('es', 'US'),
+            delegates: GlobalMaterialLocalizations.delegates,
+            child: picker,
+          );
+        }
+        return picker;
+      },
+    );
   }
 
   // =========================================================
@@ -216,7 +302,7 @@ class TimeFormatService extends ChangeNotifier with WidgetsBindingObserver {
   // =========================================================
 
   TimeOfDay? _parseStoredTime(String value) {
-    final List<String> parts = value.split(':');
+    final List<String> parts = value.trim().split(':');
 
     if (parts.length != 2) {
       return null;
@@ -244,8 +330,7 @@ class TimeFormatService extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        _preference == TimeFormatPreference.system) {
+    if (state == AppLifecycleState.resumed) {
       _actualizarFormatoSistema();
     }
   }

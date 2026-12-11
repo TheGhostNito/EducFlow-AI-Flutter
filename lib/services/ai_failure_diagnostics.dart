@@ -162,6 +162,23 @@ class AiFailureDiagnostics {
       );
     }
 
+    if (error is FirebaseException && error.plugin == 'firebase_app_check') {
+      final status = _appCheckStatus(error);
+      return AiFailureDiagnostics(
+        category: AiFailureCategory.appCheck,
+        errorType: type,
+        retryable:
+            status == null || status == 408 || status == 429 || status >= 500,
+        httpStatus: status,
+        backendStatus: switch (status) {
+          401 => 'UNAUTHENTICATED',
+          403 => 'PERMISSION_DENIED',
+          429 => 'RESOURCE_EXHAUSTED',
+          _ => null,
+        },
+      );
+    }
+
     final String message = _safeMessage(error).toLowerCase();
     if (_containsAny(message, const ['app check', 'appcheck', 'attestation'])) {
       return AiFailureDiagnostics(
@@ -333,5 +350,15 @@ class AiFailureDiagnostics {
     final Match? match = RegExp(r'server error \[(\d{3})\]')
         .firstMatch(message);
     return match == null ? null : int.tryParse(match.group(1)!);
+  }
+
+  static int? _appCheckStatus(FirebaseException error) {
+    final status = int.tryParse(error.code);
+    if (status != null && status >= 100 && status <= 599) return status;
+    final match = RegExp(
+      r'\b(?:code|http(?: status)?|status(?: code)?)\s*[:=\[]?\s*([1-5]\d{2})\b',
+      caseSensitive: false,
+    ).firstMatch(error.message ?? '');
+    return match == null ? null : int.parse(match.group(1)!);
   }
 }

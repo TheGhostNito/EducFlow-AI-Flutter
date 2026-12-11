@@ -1,3 +1,5 @@
+import '../models/asignatura.dart';
+
 enum AiDateScopeKind {
   none,
   upcoming,
@@ -216,6 +218,31 @@ String normalizeAcademicQuery(String value) =>
 
 bool containsAcademicPhrase(String text, String phrase) =>
     RegExp('(?:^| )${RegExp.escape(phrase)}(?: |\u0024)').hasMatch(text);
+
+List<Asignatura> academicSubjectsMentioned(
+  String query,
+  List<Asignatura> subjects,
+) {
+  final text = normalizeAcademicQuery(query);
+  final matches = <({Asignatura subject, String name})>[];
+  for (final subject in subjects) {
+    for (final value in [subject.nombre, subject.sigla ?? '']) {
+      final name = normalizeAcademicQuery(value);
+      if (name.isNotEmpty && containsAcademicPhrase(text, name)) {
+        matches.add((subject: subject, name: name));
+      }
+    }
+  }
+  return {
+    for (final match in matches)
+      if (!matches.any(
+        (other) =>
+            other.name.length > match.name.length &&
+            containsAcademicPhrase(other.name, match.name),
+      ))
+        match.subject,
+  }.toList();
+}
 
 String _foldAccents(String value) => value
     .replaceAll('á', 'a')

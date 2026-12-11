@@ -79,6 +79,7 @@ class _FakeSql implements AiChatSqlDataSource {
   bool failReadChat = false;
   Object? definitiveStateError;
   int messageWrites = 0;
+  Object messageTimestamp = _now;
 
   String _key(String uid, String id) => '$uid/$id';
   String _messageKey(String uid, String chatId, String id) =>
@@ -195,7 +196,7 @@ class _FakeSql implements AiChatSqlDataSource {
       'chat_id': chatId,
       'rol': role,
       ..._fields('contenido', content),
-      'creado_en': _now,
+      'creado_en': messageTimestamp,
       'es_error': isError,
     };
     messages[key] = row;
@@ -271,6 +272,58 @@ void main() {
       idGenerator: () => 'idGenerado',
     );
   });
+
+  test(
+    'mensajes nuevos e históricos conservan sus instantes y offsets',
+    () async {
+      final chat = await repository.createConversation(
+        'Horario',
+        conversationId: 'chat',
+      );
+      final localTimestamp = DateTime.fromMillisecondsSinceEpoch(
+        DateTime.utc(2025, 7, 15, 3, 30).millisecondsSinceEpoch,
+      );
+      sql.messageTimestamp = localTimestamp;
+      final sent = await repository.addMessage(
+        chatId: chat.id,
+        role: AiChatRole.user,
+        text: '¿Qué hora es?',
+        messageId: 'sent',
+      );
+      expect(sent.createdAt.isUtc, isTrue);
+      expect(sent.createdAt.isAtSameMomentAs(localTimestamp), isTrue);
+
+      const historicalValue = '2025-07-14T23:35:00-04:00';
+      sql.messageTimestamp = historicalValue;
+      final reply = await repository.addMessage(
+        chatId: chat.id,
+        role: AiChatRole.assistant,
+        text: 'Respuesta',
+        messageId: 'reply',
+      );
+      final expected = DateTime.utc(2025, 7, 15, 3, 35);
+      expect(reply.createdAt, expected);
+      final read = await repository.getMessages(chat.id);
+      expect(read.map((item) => item.createdAt), [sent.createdAt, expected]);
+      expect(
+        sql.messages['$uid/${chat.id}/reply']!['creado_en'],
+        historicalValue,
+      );
+      expect(sql.messageWrites, 2);
+
+      sql.chats['$uid/${chat.id}']!.addAll({
+        'creado_en': localTimestamp,
+        'actualizado_en': historicalValue,
+        'ultimo_mensaje_en': expected.toIso8601String(),
+        'ultima_salida_en': '2025-07-15T05:45:00+02:00',
+      });
+      final saved = (await repository.getConversations()).single;
+      expect(saved.createdAt, localTimestamp.toUtc());
+      expect(saved.updatedAt, expected);
+      expect(saved.lastMessageAt, expected);
+      expect(saved.lastExitAt, DateTime.utc(2025, 7, 15, 3, 45));
+    },
+  );
 
   test('bytea hex, Base64 y longitudes coinciden con el contrato v1', () {
     final cipher = AiChatCipher(

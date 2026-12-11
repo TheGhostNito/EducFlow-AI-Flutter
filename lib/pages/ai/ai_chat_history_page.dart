@@ -554,18 +554,15 @@ class _AiChatHistoryPageState extends State<AiChatHistoryPage>
   }
 
   String _formatDate(DateTime value) {
-    final DateTime now = DateTime.now();
-
-    final DateTime today = DateTime(now.year, now.month, now.day);
-
-    final DateTime date = DateTime(value.year, value.month, value.day);
-
-    final int difference = today.difference(date).inDays;
-
-    final String time = _timeFormatService.formatStoredTime(
+    final now = DateTime.now();
+    final local = value.toLocal();
+    // Compara fechas civiles, aunque entre medianoches haya 23 o 25 horas.
+    final today = DateTime.utc(now.year, now.month, now.day);
+    final date = DateTime.utc(local.year, local.month, local.day);
+    final difference = today.difference(date).inDays;
+    final time = _timeFormatService.formatTime(
       context,
-      '${value.hour.toString().padLeft(2, '0')}:'
-      '${value.minute.toString().padLeft(2, '0')}',
+      TimeOfDay.fromDateTime(local),
     );
 
     if (difference == 0) {
@@ -576,9 +573,9 @@ class _AiChatHistoryPageState extends State<AiChatHistoryPage>
       return _spanish ? 'Ayer · $time' : 'Yesterday · $time';
     }
 
-    return '${value.day.toString().padLeft(2, '0')}/'
-        '${value.month.toString().padLeft(2, '0')}/'
-        '${value.year} · $time';
+    return '${local.day.toString().padLeft(2, '0')}/'
+        '${local.month.toString().padLeft(2, '0')}/'
+        '${local.year} · $time';
   }
 
   String _messageCountLabel(int count) {

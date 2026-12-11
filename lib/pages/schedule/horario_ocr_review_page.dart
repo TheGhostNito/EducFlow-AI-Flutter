@@ -8,6 +8,7 @@ import '../../services/horario_importacion_service.dart';
 import '../../services/horario_documento_original_service.dart';
 import '../../services/ocr_file_picker_service.dart';
 import '../../widgets/app_transparent_app_bar.dart';
+import '../ocr/widgets/ocr_pdf_preview.dart';
 
 class HorarioOcrReviewPage extends StatefulWidget {
   const HorarioOcrReviewPage({
@@ -66,6 +67,32 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
   bool _saving = false;
 
   String _t(String es, String en) => widget.spanish ? es : en;
+
+  void _showOriginal(OcrPickedFile file) => showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(_t('Horario original', 'Original schedule')),
+      content: SizedBox(
+        width: 640,
+        child: file.mimeType == 'application/pdf'
+            ? OcrPdfPreview(
+                bytes: file.bytes,
+                sourceName: file.name,
+                spanish: widget.spanish,
+              )
+            : SizedBox(
+                height: 360,
+                child: InteractiveViewer(child: Image.memory(file.bytes)),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(_t('Cerrar', 'Close')),
+        ),
+      ],
+    ),
+  );
 
   @override
   void initState() {
@@ -637,9 +664,16 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
         },
       );
       if (mounted) Navigator.pop(context, true);
-    } catch (error) {
+    } catch (_) {
       if (!mounted) return;
-      setState(() => _errors = [_safeError(error)]);
+      setState(() {
+        _errors = [
+          _t(
+            'No pudimos confirmar el guardado. Revisa tu horario antes de volver a intentar.',
+            'We could not confirm the save. Check your schedule before trying again.',
+          ),
+        ];
+      });
       _scrollController.animateTo(
         0,
         duration: const Duration(milliseconds: 300),
@@ -746,10 +780,6 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
     return clean.isEmpty ? null : clean;
   }
 
-  String _safeError(Object error) {
-    return error.toString().replaceFirst(RegExp(r'^\w+Exception:\s*'), '');
-  }
-
   Widget _summaryRow(String label, String value) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 4),
     child: Row(
@@ -773,6 +803,26 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
           children: [
             _intro(),
+            if (widget.originalFile case final archivo?)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => _showOriginal(archivo),
+                  icon: const Icon(Icons.description_outlined),
+                  label: Text(
+                    _t('Consultar horario original', 'View original schedule'),
+                  ),
+                ),
+              ),
+            if (widget.result.pendingReview.contains(
+              'document_layout_requires_review',
+            ))
+              Text(
+                _t(
+                  'Faltan datos por comprobar. Consulta el original y completa las asignaturas o sesiones que falten.',
+                  'Some details need verification. Check the original and complete missing courses or sessions.',
+                ),
+              ),
             if (_errors.isNotEmpty) ...[
               const SizedBox(height: 12),
               _errorSummary(),
@@ -789,10 +839,19 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
               _subjectCard(_subjects[index], index),
               const SizedBox(height: 12),
             ],
+            if (widget.originalFile != null)
+              OutlinedButton.icon(
+                onPressed: () =>
+                    setState(() => _subjects.add(_SubjectDraft.empty())),
+                icon: const Icon(Icons.add),
+                label: Text(
+                  _t('Añadir asignatura omitida', 'Add missing course'),
+                ),
+              ),
             const SizedBox(height: 8),
             FilledButton.icon(
               key: const Key('horario-review-confirm'),
-              onPressed: _review,
+              onPressed: _subjects.isEmpty ? null : _review,
               icon: const Icon(Icons.fact_check_outlined),
               label: Text(
                 _t('Validar y revisar resumen', 'Validate and review summary'),
@@ -977,6 +1036,21 @@ class _HorarioOcrReviewPageState extends State<HorarioOcrReviewPage> {
       ),
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       children: [
+        if (widget.originalFile != null)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => setState(() {
+                _subjects.remove(subject);
+                WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => subject.dispose(),
+                );
+                _errors = const [];
+              }),
+              icon: const Icon(Icons.remove_circle_outline),
+              label: Text(_t('Quitar asignatura', 'Remove course')),
+            ),
+          ),
         TextField(
           key: ValueKey('horario-review-subject-name-$subjectIndex'),
           controller: subject.name,
@@ -1235,6 +1309,16 @@ class _SubjectDraft {
     required this.weeklyBlocks,
     required this.datedSessions,
   });
+
+  factory _SubjectDraft.empty() => _SubjectDraft(
+    name: TextEditingController(),
+    code: TextEditingController(),
+    section: TextEditingController(),
+    professor: TextEditingController(),
+    professorEmail: TextEditingController(),
+    weeklyBlocks: [],
+    datedSessions: [],
+  );
 
   factory _SubjectDraft.fromResult(HorarioOcrSubject subject) => _SubjectDraft(
     name: TextEditingController(text: subject.name ?? ''),

@@ -1,6 +1,9 @@
+import 'dart:convert';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../../firebase_options.dart';
 import '../../firebase_options_testing.dart';
@@ -18,6 +21,7 @@ class AppEnvironmentConfig {
     'EDUFLOW_APP_ENVIRONMENT',
     defaultValue: 'production',
   );
+  static const _testing = _environmentName == 'testing';
 
   static const productionFirebaseProjectId = 'educflow-ai';
   static const testingFirebaseProjectId = 'eduflow-ai-testing';
@@ -25,6 +29,8 @@ class AppEnvironmentConfig {
       '1:621346416674:android:ebdfb4dcdf7d41c8dd027b';
   static const testingFirebaseAndroidAppId =
       '1:495312343955:android:3ca51a17095d2702f9ce66';
+  static const testingFirebaseWebAppId =
+      '1:495312343955:web:b5e677017f65d3f5f9ce66';
   static const productionAndroidPackage = 'com.martinrozas.eduflowai';
   static const testingAndroidPackage = 'com.martinrozas.eduflowai.testing';
   static const productionSupabaseProjectRef = 'ubjmdfwkjgblnjgmufpc';
@@ -39,36 +45,53 @@ class AppEnvironmentConfig {
   };
 
   static FirebaseOptions get firebaseOptions {
-    if (environment == EducFlowEnvironment.production) {
+    if (_environmentName == 'production') {
       return DefaultFirebaseOptions.currentPlatform;
     }
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+    if (_environmentName != 'testing') {
+      throw StateError(
+        'EDUFLOW_APP_ENVIRONMENT debe ser production o testing.',
+      );
+    }
+    if (kIsWeb) return TestingFirebaseOptions.web;
+    if (defaultTargetPlatform != TargetPlatform.android) {
       throw UnsupportedError(
-        'El entorno testing de Fase 2B.2 está habilitado solo para Android.',
+        'El entorno Testing está habilitado para Android y Web.',
       );
     }
     return TestingFirebaseOptions.android;
   }
 
   static String get expectedFirebaseProjectId =>
-      environment == EducFlowEnvironment.testing
-      ? testingFirebaseProjectId
-      : productionFirebaseProjectId;
+      _testing ? testingFirebaseProjectId : productionFirebaseProjectId;
 
   static String get expectedFirebaseAppId =>
-      environment == EducFlowEnvironment.testing
-      ? testingFirebaseAndroidAppId
-      : productionFirebaseAndroidAppId;
+      _testing ? testingFirebaseAndroidAppId : productionFirebaseAndroidAppId;
 
   static String get expectedSupabaseProjectRef =>
-      environment == EducFlowEnvironment.testing
-      ? testingSupabaseProjectRef
-      : productionSupabaseProjectRef;
+      _testing ? testingSupabaseProjectRef : productionSupabaseProjectRef;
 
   static String get expectedAndroidPackage =>
-      environment == EducFlowEnvironment.testing
-      ? testingAndroidPackage
-      : productionAndroidPackage;
+      _testing ? testingAndroidPackage : productionAndroidPackage;
+
+  static Future<({String version, String compilacion})?>
+  consultarCompilacion() async {
+    Map<Object?, Object?>? datos;
+    if (kIsWeb) {
+      final respuesta = await http
+          .get(Uri.base.resolve('version.json'))
+          .timeout(const Duration(seconds: 5));
+      if (respuesta.statusCode == 200) {
+        datos = jsonDecode(respuesta.body) as Map;
+      }
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      datos = await _androidEnvironmentChannel.invokeMapMethod('getBuildInfo');
+    }
+    final version = datos?['version'];
+    final compilacion = datos?['build_number'];
+    if (version is! String || compilacion == null) return null;
+    return (version: version, compilacion: '$compilacion');
+  }
 
   static Future<void> validateNativeEnvironment() async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
@@ -90,10 +113,23 @@ class AppEnvironmentConfig {
         'Firebase no coincide con el entorno ${environment.name}.',
       );
     }
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    if (kIsWeb && _testing) {
+      if (actual != TestingFirebaseOptions.web) {
+        throw StateError('Firebase Web no coincide con la app de Testing.');
+      }
+    } else if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       validateAndroidFirebaseAppId(
         actualAppId: actual.appId,
         expectedAppId: expectedFirebaseAppId,
+      );
+    }
+  }
+
+  static void validateSupabaseUrl(String actualUrl) {
+    final destino = 'https://$expectedSupabaseProjectRef.supabase.co';
+    if (actualUrl != destino && actualUrl != '$destino/') {
+      throw StateError(
+        'El origen de Supabase no coincide con el entorno ${environment.name}.',
       );
     }
   }

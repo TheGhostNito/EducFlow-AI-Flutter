@@ -847,57 +847,55 @@ class _LoginPageState extends State<LoginPage> {
             ],
           ),
 
-          const SizedBox(height: 12),
-
-          // ===================================================
-          // CREAR CUENTA
-          // ===================================================
-          Wrap(
-            alignment: WrapAlignment.center,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                _espanol
-                    ? '¿No tienes una cuenta? '
-                    : 'Don\'t have an account? ',
-                style: TextStyle(
-                  color: oscuro
-                      ? const Color(0xFFA9B1BF)
-                      : const Color(0xFF6B7280),
-                  fontSize: 14,
-                ),
-              ),
-
-              TextButton(
-                onPressed: _actionInProgress
-                    ? null
-                    : () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder:
-                                widget.registerPageBuilder ??
-                                (_) => RegisterPage(
-                                  sessionController: _sessionController,
-                                ),
-                          ),
-                        );
-                      },
-                style: TextButton.styleFrom(
-                  padding: EdgeInsets.zero,
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: Text(
-                  _espanol ? 'Crear cuenta' : 'Create account',
-                  style: const TextStyle(
-                    color: _primaryColor,
+          if (!const bool.fromEnvironment('EDUFLOW_PRIVATE_PILOT')) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  _espanol
+                      ? '¿No tienes una cuenta? '
+                      : 'Don\'t have an account? ',
+                  style: TextStyle(
+                    color: oscuro
+                        ? const Color(0xFFA9B1BF)
+                        : const Color(0xFF6B7280),
                     fontSize: 14,
-                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              ),
-            ],
-          ),
+
+                TextButton(
+                  onPressed: _actionInProgress
+                      ? null
+                      : () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder:
+                                  widget.registerPageBuilder ??
+                                  (_) => RegisterPage(
+                                    sessionController: _sessionController,
+                                  ),
+                            ),
+                          );
+                        },
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.zero,
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    _espanol ? 'Crear cuenta' : 'Create account',
+                    style: const TextStyle(
+                      color: _primaryColor,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );

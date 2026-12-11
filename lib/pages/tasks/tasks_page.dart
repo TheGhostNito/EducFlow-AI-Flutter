@@ -1,3 +1,5 @@
+import 'dart:ui' show SemanticsRole;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:ionicons/ionicons.dart';
@@ -24,10 +26,18 @@ List<Tarea> filterTasksForSubject(Iterable<Tarea> tasks, String? subjectId) {
 }
 
 class TasksPage extends StatefulWidget {
-  const TasksPage({this.initialTaskId, this.initialSubjectId, super.key});
+  const TasksPage({
+    this.initialTaskId,
+    this.initialSubjectId,
+    this.tareasService,
+    this.asignaturasService,
+    super.key,
+  });
 
   final String? initialTaskId;
   final String? initialSubjectId;
+  final TareasService? tareasService;
+  final AsignaturasService? asignaturasService;
 
   @override
   State<TasksPage> createState() => _TasksPageState();
@@ -36,9 +46,9 @@ class TasksPage extends StatefulWidget {
 class _TasksPageState extends State<TasksPage> {
   static const Color _primaryColor = Color(0xFF5B5FEF);
 
-  final TareasService _tareasService = TareasService.instance;
+  late final TareasService _tareasService;
 
-  final AsignaturasService _asignaturasService = AsignaturasService.instance;
+  late final AsignaturasService _asignaturasService;
 
   final TranslationService _translationService = TranslationService.instance;
 
@@ -96,6 +106,10 @@ class _TasksPageState extends State<TasksPage> {
   @override
   void initState() {
     super.initState();
+
+    _tareasService = widget.tareasService ?? TareasService.instance;
+    _asignaturasService =
+        widget.asignaturasService ?? AsignaturasService.instance;
 
     _translationService.addListener(_actualizarPantalla);
 
@@ -397,42 +411,7 @@ class _TasksPageState extends State<TasksPage> {
       context: context,
       barrierDismissible: false,
       barrierColor: Colors.black.withValues(alpha: 0.78),
-      builder: (dialogContext) {
-        final bool oscuro =
-            Theme.of(dialogContext).brightness == Brightness.dark;
-
-        return AlertDialog(
-          backgroundColor: oscuro ? const Color(0xFF18181D) : Colors.white,
-          surfaceTintColor: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(22),
-          ),
-          title: Text(_espanol ? '¿Eliminar tarea?' : 'Delete task?'),
-          content: Text(
-            _espanol
-                ? '¿Seguro que quieres eliminar "${tarea.titulo}"?\n\nEsta acción no se puede deshacer.'
-                : 'Are you sure you want to delete "${tarea.titulo}"?\n\nThis action cannot be undone.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Navigator.of(dialogContext).pop(false);
-              },
-              child: Text(_espanol ? 'Cancelar' : 'Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.of(dialogContext).pop(true);
-              },
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFFDC2626),
-                foregroundColor: Colors.white,
-              ),
-              child: Text(_espanol ? 'Eliminar' : 'Delete'),
-            ),
-          ],
-        );
-      },
+      builder: (_) => _TaskDeletionDialog(task: tarea, spanish: _espanol),
     );
 
     return confirmar == true;
@@ -1452,6 +1431,119 @@ class _TasksPageState extends State<TasksPage> {
                 offset: Offset(0, 8),
               ),
             ],
+    );
+  }
+}
+
+class _TaskDeletionDialog extends StatelessWidget {
+  const _TaskDeletionDialog({required this.task, required this.spanish});
+
+  final Tarea task;
+  final bool spanish;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final background = theme.brightness == Brightness.dark
+        ? const Color(0xFF18181D)
+        : Colors.white;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(22),
+    );
+    final title = spanish ? '¿Eliminar tarea?' : 'Delete task?';
+    final message = Text(
+      spanish
+          ? '¿Seguro que quieres eliminar "${task.titulo}"?\n\nEsta acción no se puede deshacer.'
+          : 'Are you sure you want to delete "${task.titulo}"?\n\nThis action cannot be undone.',
+    );
+    final actions = [
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(false),
+        child: Text(spanish ? 'Cancelar' : 'Cancel'),
+      ),
+      FilledButton(
+        onPressed: () => Navigator.of(context).pop(true),
+        style: FilledButton.styleFrom(
+          backgroundColor: const Color(0xFFDC2626),
+          foregroundColor: Colors.white,
+        ),
+        child: Text(spanish ? 'Eliminar' : 'Delete'),
+      ),
+    ];
+
+    // Usa el espacio libre de este frame y evita descontar el teclado otra vez
+    // en el Dialog, cuyo padding interno tiene su propia animación.
+    return Padding(
+      padding: MediaQuery.viewInsetsOf(context),
+      child: MediaQuery.removeViewInsets(
+        context: context,
+        removeLeft: true,
+        removeTop: true,
+        removeRight: true,
+        removeBottom: true,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            if (constraints.maxHeight >= 160) {
+              return AlertDialog(
+                backgroundColor: background,
+                surfaceTintColor: Colors.transparent,
+                shape: shape,
+                scrollable: true,
+                title: Text(title),
+                content: message,
+                actions: actions,
+              );
+            }
+
+            final text = [
+              Text(title, style: theme.textTheme.titleMedium),
+              const SizedBox(height: 4),
+              message,
+            ];
+            final sideActions =
+                constraints.maxWidth >= 360 &&
+                MediaQuery.textScalerOf(context).scale(14) <= 20;
+            return Dialog(
+              backgroundColor: background,
+              surfaceTintColor: Colors.transparent,
+              shape: shape,
+              semanticsRole: SemanticsRole.alertDialog,
+              constraints: const BoxConstraints(maxWidth: 560),
+              insetPadding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: sideActions
+                    ? Row(
+                        children: [
+                          Expanded(
+                            child: SingleChildScrollView(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: text,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ...actions,
+                        ],
+                      )
+                    : SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            ...text,
+                            OverflowBar(
+                              alignment: MainAxisAlignment.end,
+                              children: actions,
+                            ),
+                          ],
+                        ),
+                      ),
+              ),
+            );
+          },
+        ),
+      ),
     );
   }
 }

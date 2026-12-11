@@ -476,18 +476,12 @@ class MallaMultimodalReviewPanel extends StatelessWidget {
     trailing: _decisionMenu(
       key: ValueKey('membership-${certification.id}-$index'),
       value: certification.memberships[index].decision,
-      allowAccepted:
-          certification.decision == MallaProposalDecision.suggested ||
-          certification.decision == MallaProposalDecision.accepted,
-      onSelected: (value) {
-        if (value == MallaProposalDecision.accepted) {
-          onConfirmCertificationGroup(certification, [
-            certification.memberships[index],
-          ]);
-        } else {
-          onMembershipDecision(certification.memberships[index], value);
-        }
-      },
+      allowAccepted: review.canAcceptCertificationMembership(
+        certification,
+        certification.memberships[index],
+      ),
+      onSelected: (value) =>
+          onMembershipDecision(certification.memberships[index], value),
     ),
   );
 
@@ -505,6 +499,9 @@ class MallaMultimodalReviewPanel extends StatelessWidget {
         trailing: _decisionMenu(
           key: ValueKey('certification-${certification.id}'),
           value: certification.decision,
+          allowAccepted: certification.evidence.any(
+            (item) => item.trim().isNotEmpty,
+          ),
           onSelected: (value) => onCertificationDecision(certification, value),
         ),
       );
@@ -568,6 +565,10 @@ class MallaMultimodalReviewPanel extends StatelessWidget {
       );
     }
     return switch (value) {
+      'document_prerequisites_require_review' => _t(
+        'Comprueba las flechas del original y añade los prerrequisitos que falten.',
+        'Check the arrows on the original and add any missing prerequisites.',
+      ),
       'code_missing' ||
       'code_uncertain' => _t('Código sin confirmar', 'Code not confirmed'),
       'credits_missing' || 'credits_uncertain' => _t(
@@ -640,10 +641,12 @@ class MallaPersistedRelationshipGroups extends StatefulWidget {
     required this.onConfirmPrerequisites,
     required this.onDecidePrerequisite,
     required this.onConfirmCertification,
+    required this.onDecideCertification,
     required this.onDecideMembership,
     this.includePrerequisites = true,
     this.includeCertifications = true,
     this.showHeader = true,
+    this.readOnly = false,
   });
 
   final MallaImportReview review;
@@ -662,6 +665,11 @@ class MallaPersistedRelationshipGroups extends StatefulWidget {
   onConfirmCertification;
   final Future<bool> Function(
     MallaCertificationProposal certification,
+    MallaProposalDecision decision,
+  )
+  onDecideCertification;
+  final Future<bool> Function(
+    MallaCertificationProposal certification,
     MallaCertificationMembershipProposal membership,
     MallaProposalDecision decision,
   )
@@ -669,6 +677,7 @@ class MallaPersistedRelationshipGroups extends StatefulWidget {
   final bool includePrerequisites;
   final bool includeCertifications;
   final bool showHeader;
+  final bool readOnly;
 
   @override
   State<MallaPersistedRelationshipGroups> createState() =>
@@ -682,7 +691,7 @@ class _MallaPersistedRelationshipGroupsState
   String _t(String es, String en) => widget.spanish ? es : en;
 
   Future<void> _run(Future<bool> Function() operation) async {
-    if (_saving) return;
+    if (_saving || widget.readOnly) return;
     setState(() => _saving = true);
     try {
       await operation();
@@ -696,19 +705,9 @@ class _MallaPersistedRelationshipGroupsState
     final prerequisiteGroups = widget.includePrerequisites
         ? widget.review.prerequisiteGroups
         : const <MallaPrerequisiteGroup>[];
-    final certifications =
-        (widget.includeCertifications
-                ? widget.review.certifications
-                : const <MallaCertificationProposal>[])
-            .where(
-              (item) =>
-                  item.decision != MallaProposalDecision.pending ||
-                  item.memberships.any(
-                    (membership) =>
-                        membership.decision != MallaProposalDecision.pending,
-                  ),
-            )
-            .toList();
+    final certifications = widget.includeCertifications
+        ? widget.review.certifications
+        : const <MallaCertificationProposal>[];
     return Column(
       key: const Key('malla-persisted-relationship-groups'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -744,6 +743,7 @@ class _MallaPersistedRelationshipGroupsState
                   group: group,
                   review: widget.review,
                   spanish: widget.spanish,
+                  readOnly: widget.readOnly,
                   allowedDecisions: const {
                     MallaProposalDecision.accepted,
                     MallaProposalDecision.rejected,
@@ -762,21 +762,20 @@ class _MallaPersistedRelationshipGroupsState
                   spanish: widget.spanish,
                   parentAllowedDecisions: const {
                     MallaProposalDecision.accepted,
+                    MallaProposalDecision.rejected,
                   },
                   membershipAllowedDecisions: const {
                     MallaProposalDecision.accepted,
                     MallaProposalDecision.rejected,
                   },
                   includePendingMemberships: true,
+                  persisted: true,
+                  readOnly: widget.readOnly,
                   onConfirm: (parent, selected) => _run(
                     () => widget.onConfirmCertification(parent, selected),
                   ),
                   onCertificationDecision: (parent, decision) {
-                    if (decision == MallaProposalDecision.accepted) {
-                      _run(
-                        () => widget.onConfirmCertification(parent, const []),
-                      );
-                    }
+                    _run(() => widget.onDecideCertification(parent, decision));
                   },
                   onMembershipDecision: (membership, decision) => _run(
                     () => widget.onDecideMembership(
@@ -814,6 +813,7 @@ class _PrerequisiteGroupCard extends StatefulWidget {
     required this.onConfirm,
     required this.onDecision,
     this.allowedDecisions,
+    this.readOnly = false,
   });
 
   final MallaPrerequisiteGroup group;
@@ -826,6 +826,7 @@ class _PrerequisiteGroupCard extends StatefulWidget {
   )
   onDecision;
   final Set<MallaProposalDecision>? allowedDecisions;
+  final bool readOnly;
 
   @override
   State<_PrerequisiteGroupCard> createState() => _PrerequisiteGroupCardState();
@@ -869,7 +870,7 @@ class _PrerequisiteGroupCardState extends State<_PrerequisiteGroupCard> {
               width: double.infinity,
               child: FilledButton(
                 key: ValueKey('confirm-prerequisite-group-${widget.group.id}'),
-                onPressed: selected.isEmpty
+                onPressed: widget.readOnly || selected.isEmpty
                     ? null
                     : () => widget.onConfirm(selected),
                 child: Text(
@@ -897,13 +898,15 @@ class _PrerequisiteGroupCardState extends State<_PrerequisiteGroupCard> {
           ? Checkbox(
               key: ValueKey('select-prerequisite-${_key(proposal)}'),
               value: selected,
-              onChanged: (value) => setState(() {
-                if (value == true) {
-                  _excluded.remove(_key(proposal));
-                } else {
-                  _excluded.add(_key(proposal));
-                }
-              }),
+              onChanged: widget.readOnly
+                  ? null
+                  : (value) => setState(() {
+                      if (value == true) {
+                        _excluded.remove(_key(proposal));
+                      } else {
+                        _excluded.add(_key(proposal));
+                      }
+                    }),
             )
           : Icon(_decisionIcon(proposal.decision)),
       title: Text('$source → $target'),
@@ -922,6 +925,7 @@ class _PrerequisiteGroupCardState extends State<_PrerequisiteGroupCard> {
         key: ValueKey('grouped-prerequisite-menu-${_key(proposal)}'),
         value: proposal.decision,
         spanish: widget.spanish,
+        enabled: !widget.readOnly,
         allowedDecisions: widget.allowedDecisions,
         onSelected: (value) => widget.onDecision(proposal, value),
       ),
@@ -941,6 +945,8 @@ class _CertificationGroupCard extends StatefulWidget {
     this.parentAllowedDecisions,
     this.membershipAllowedDecisions,
     this.includePendingMemberships = false,
+    this.persisted = false,
+    this.readOnly = false,
   });
 
   final MallaCertificationProposal certification;
@@ -964,6 +970,8 @@ class _CertificationGroupCard extends StatefulWidget {
   final Set<MallaProposalDecision>? parentAllowedDecisions;
   final Set<MallaProposalDecision>? membershipAllowedDecisions;
   final bool includePendingMemberships;
+  final bool persisted;
+  final bool readOnly;
 
   @override
   State<_CertificationGroupCard> createState() =>
@@ -976,6 +984,22 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
   String _t(String es, String en) => widget.spanish ? es : en;
 
   @override
+  void didUpdateWidget(covariant _CertificationGroupCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.certification.id != widget.certification.id) {
+      _excludedCourseIds.clear();
+      return;
+    }
+    final selectableIds = widget.certification.memberships
+        .where((item) => item.decision == MallaProposalDecision.suggested)
+        .map((item) => item.courseId)
+        .toSet();
+    _excludedCourseIds.removeWhere(
+      (courseId) => !selectableIds.contains(courseId),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final certification = widget.certification;
     final visibleMemberships = certification.memberships
@@ -985,19 +1009,26 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
               item.decision != MallaProposalDecision.pending,
         )
         .toList();
-    final selected = visibleMemberships
-        .where(
-          (item) =>
-              item.decision == MallaProposalDecision.suggested &&
-              !_excludedCourseIds.contains(item.courseId),
-        )
-        .toList();
     final hasAcceptedMembership = certification.memberships.any(
       (item) => item.decision == MallaProposalDecision.accepted,
     );
     final parentAllowsConfirmation =
         certification.decision == MallaProposalDecision.suggested ||
         certification.decision == MallaProposalDecision.accepted;
+    final selected = parentAllowsConfirmation
+        ? visibleMemberships
+              .where(
+                (item) =>
+                    item.decision == MallaProposalDecision.suggested &&
+                    (widget.persisted ||
+                        widget.review.canAcceptCertificationMembership(
+                          certification,
+                          item,
+                        )) &&
+                    !_excludedCourseIds.contains(item.courseId),
+              )
+              .toList()
+        : const <MallaCertificationMembershipProposal>[];
     return Card(
       key: ValueKey('certification-card-${certification.id}'),
       margin: const EdgeInsets.fromLTRB(12, 5, 12, 7),
@@ -1016,7 +1047,11 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
           key: ValueKey('certification-parent-${certification.id}'),
           value: certification.decision,
           spanish: widget.spanish,
-          allowedDecisions: hasAcceptedMembership
+          enabled: !widget.readOnly,
+          allowAccepted:
+              widget.persisted ||
+              certification.evidence.any((item) => item.trim().isNotEmpty),
+          allowedDecisions: hasAcceptedMembership && !widget.persisted
               ? const {MallaProposalDecision.accepted}
               : widget.parentAllowedDecisions,
           onSelected: (value) =>
@@ -1034,7 +1069,7 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
                 ),
               ),
             ),
-          if (hasAcceptedMembership)
+          if (hasAcceptedMembership && !widget.persisted)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Align(
@@ -1058,7 +1093,10 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
                 key: ValueKey(
                   'confirm-certification-group-${certification.id}',
                 ),
-                onPressed: parentAllowsConfirmation && selected.isNotEmpty
+                onPressed:
+                    !widget.readOnly &&
+                        parentAllowsConfirmation &&
+                        selected.isNotEmpty
                     ? () => widget.onConfirm(certification, selected)
                     : null,
                 child: Text(
@@ -1080,8 +1118,17 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
     bool parentAllowsConfirmation,
   ) {
     final suggested = membership.decision == MallaProposalDecision.suggested;
+    final canSelect =
+        parentAllowsConfirmation &&
+        (widget.persisted ||
+            widget.review.canAcceptCertificationMembership(
+              widget.certification,
+              membership,
+            ));
     final selected =
-        suggested && !_excludedCourseIds.contains(membership.courseId);
+        canSelect &&
+        suggested &&
+        !_excludedCourseIds.contains(membership.courseId);
     return ListTile(
       key: ValueKey(
         'grouped-membership-${widget.certification.id}-${membership.courseId}',
@@ -1092,13 +1139,15 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
                 'select-membership-${widget.certification.id}-${membership.courseId}',
               ),
               value: selected,
-              onChanged: (value) => setState(() {
-                if (value == true) {
-                  _excludedCourseIds.remove(membership.courseId);
-                } else {
-                  _excludedCourseIds.add(membership.courseId);
-                }
-              }),
+              onChanged: !widget.readOnly && canSelect
+                  ? (value) => setState(() {
+                      if (value == true) {
+                        _excludedCourseIds.remove(membership.courseId);
+                      } else {
+                        _excludedCourseIds.add(membership.courseId);
+                      }
+                    })
+                  : null,
             )
           : Icon(_decisionIcon(membership.decision)),
       title: Text(widget.review.courseName(membership.courseId)),
@@ -1115,10 +1164,16 @@ class _CertificationGroupCardState extends State<_CertificationGroupCard> {
         ),
         value: membership.decision,
         spanish: widget.spanish,
-        allowAccepted: parentAllowsConfirmation,
+        enabled: !widget.readOnly,
+        allowAccepted: widget.persisted && !suggested
+            ? widget.certification.decision == MallaProposalDecision.accepted
+            : canSelect,
         allowedDecisions: widget.membershipAllowedDecisions,
         onSelected: (value) {
-          if (value == MallaProposalDecision.accepted) {
+          if (value == membership.decision) return;
+          if (value == MallaProposalDecision.accepted &&
+              widget.persisted &&
+              suggested) {
             widget.onConfirm(widget.certification, [membership]);
           } else {
             widget.onMembershipDecision(membership, value);
@@ -1137,6 +1192,7 @@ class _ReviewDecisionMenu extends StatelessWidget {
     required this.onSelected,
     this.allowAccepted = true,
     this.allowedDecisions,
+    this.enabled = true,
   });
 
   final MallaProposalDecision value;
@@ -1144,6 +1200,7 @@ class _ReviewDecisionMenu extends StatelessWidget {
   final ValueChanged<MallaProposalDecision> onSelected;
   final bool allowAccepted;
   final Set<MallaProposalDecision>? allowedDecisions;
+  final bool enabled;
 
   String _t(String es, String en) => spanish ? es : en;
 
@@ -1157,6 +1214,7 @@ class _ReviewDecisionMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) => PopupMenuButton<MallaProposalDecision>(
     tooltip: _t('Cambiar revisión', 'Change review'),
+    enabled: enabled,
     initialValue: value,
     onSelected: onSelected,
     itemBuilder: (_) => [

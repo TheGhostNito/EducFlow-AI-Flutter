@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'realtime_academico.dart';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -31,10 +33,7 @@ class EvaluacionesSqlCodec {
     final asignaturaId = fila['asignatura_id']?.toString().trim() ?? '';
     final fecha = _fecha(fila['fecha']);
     final creadaEn = _timestamp(fila['creada_en'], 'creada_en');
-    final actualizadaEn = _timestamp(
-      fila['actualizada_en'],
-      'actualizada_en',
-    );
+    final actualizadaEn = _timestamp(fila['actualizada_en'], 'actualizada_en');
 
     if (id.isEmpty || titulo.isEmpty || asignaturaId.isEmpty) {
       throw const FormatException(
@@ -70,9 +69,8 @@ class EvaluacionesSqlCodec {
   String? normalizarHora(Object? valor) {
     final texto = valor?.toString().trim() ?? '';
     if (texto.isEmpty) return null;
-    final coincidencia = RegExp(
-      r'^(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$',
-    ).firstMatch(texto);
+    final coincidencia = RegExp(r'^(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$')
+        .firstMatch(texto);
     if (coincidencia == null) {
       throw FormatException('Hora SQL no válida: $texto');
     }
@@ -81,9 +79,7 @@ class EvaluacionesSqlCodec {
 
   DateTime _fecha(Object? valor) {
     final texto = valor?.toString().trim() ?? '';
-    final coincidencia = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(
-      texto,
-    );
+    final coincidencia = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(texto);
     if (coincidencia == null) {
       throw FormatException('Fecha SQL no válida: $texto');
     }
@@ -203,10 +199,14 @@ class SupabaseEvaluacionesDataSource implements EvaluacionesDataSource {
   @override
   Stream<void> observarCambios(String uid) {
     RealtimeChannel? canal;
+    StreamSubscription<void>? recarga;
     late StreamController<void> controlador;
 
     controlador = StreamController<void>(
       onListen: () {
+        recarga = observarRecargaAcademica(uid, () {
+          if (!controlador.isClosed) controlador.add(null);
+        });
         canal = _supabase
             .channel('evaluaciones-$uid-${_canalSecuencia++}')
             .onPostgresChanges(
@@ -229,6 +229,7 @@ class SupabaseEvaluacionesDataSource implements EvaluacionesDataSource {
             });
       },
       onCancel: () async {
+        await recarga?.cancel();
         final canalActual = canal;
         if (canalActual != null) await _supabase.removeChannel(canalActual);
       },

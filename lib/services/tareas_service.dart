@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'realtime_academico.dart';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -192,10 +194,14 @@ class SupabaseTareasDataSource implements TareasDataSource {
   @override
   Stream<void> observarCambios(String uid) {
     RealtimeChannel? canal;
+    StreamSubscription<void>? recarga;
     late StreamController<void> controlador;
 
     controlador = StreamController<void>(
       onListen: () {
+        recarga = observarRecargaAcademica(uid, () {
+          if (!controlador.isClosed) controlador.add(null);
+        });
         canal = _supabase
             .channel('tareas-$uid-${_canalSecuencia++}')
             .onPostgresChanges(
@@ -218,6 +224,7 @@ class SupabaseTareasDataSource implements TareasDataSource {
             });
       },
       onCancel: () async {
+        await recarga?.cancel();
         final canalActual = canal;
         if (canalActual != null) await _supabase.removeChannel(canalActual);
       },
@@ -255,6 +262,8 @@ class TareasService {
 
   int get versionDatos => _versionDatos;
 
+  String capturarUid() => _uidActual();
+
   Future<List<Tarea>> obtenerTodas() async {
     final tareas = await _dataSource.obtenerTodas(_uidActual());
     tareas.sort(_compararTareas);
@@ -274,7 +283,12 @@ class TareasService {
     PrioridadTarea prioridad = PrioridadTarea.media,
     DateTime? fechaEntrega,
     String? horaEntrega,
+    String? uidEsperado,
   }) async {
+    final uid = _uidActual();
+    if (uidEsperado != null && uid != uidEsperado) {
+      throw StateError('La sesión cambió antes de guardar la tarea.');
+    }
     final tituloLimpio = titulo.trim();
     if (tituloLimpio.isEmpty) {
       throw ArgumentError('El título de la tarea es obligatorio.');
@@ -295,7 +309,7 @@ class TareasService {
       creadaEn: ahora,
       actualizadaEn: ahora,
     );
-    final creada = await _dataSource.crear(_uidActual(), tarea);
+    final creada = await _dataSource.crear(uid, tarea);
     _marcarComoActualizado();
     return creada;
   }
@@ -347,7 +361,8 @@ class TareasService {
     );
   }
 
-  Future<void> eliminar(String id) async {
+  /// [alConfirmar] se ejecuta tras el borrado y antes de limpiar la notificación.
+  Future<void> eliminar(String id, {void Function()? alConfirmar}) async {
     final limpio = id.trim();
     if (limpio.isEmpty) return;
 
@@ -355,10 +370,14 @@ class TareasService {
     _marcarComoActualizado();
 
     try {
-      await _limpiarEstadoNotificacion('tarea-$limpio');
-    } catch (_) {
-      // La tarea SQL ya fue eliminada. La limpieza del estado de notificación
-      // es best-effort y no debe revertir ni ocultar ese resultado.
+      alConfirmar?.call();
+    } finally {
+      try {
+        await _limpiarEstadoNotificacion('tarea-$limpio');
+      } catch (_) {
+        // La tarea SQL ya fue eliminada. La limpieza del estado de notificación
+        // es best-effort y no debe revertir ni ocultar ese resultado.
+      }
     }
   }
 

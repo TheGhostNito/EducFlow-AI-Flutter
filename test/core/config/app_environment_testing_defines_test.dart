@@ -1,3 +1,4 @@
+import 'package:eduflow_ai/core/auth/session_controller.dart';
 import 'package:eduflow_ai/core/config/app_environment_config.dart';
 import 'package:eduflow_ai/core/config/backend_config.dart';
 import 'package:eduflow_ai/services/malla_multimodal_persistence_service.dart';
@@ -30,6 +31,7 @@ void main() {
 
       expect(firebase.projectId, 'eduflow-ai-testing');
       expect(firebase.appId, AppEnvironmentConfig.testingFirebaseAndroidAppId);
+      expect(SessionController.differentiatedSession, isTrue);
       expect(
         MallaMultimodalPersistenceConfig.environment.allows(
           firebaseProjectId: firebase.projectId,

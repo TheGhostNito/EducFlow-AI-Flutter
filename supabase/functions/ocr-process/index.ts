@@ -4,6 +4,13 @@ import { PDFDocument } from "npm:pdf-lib@1.17.1";
 
 import { decodeProtectedHeader, importX509, jwtVerify } from "npm:jose@6.1.0";
 
+import {
+  resolveStudentUid,
+  studentAccessConfiguration,
+} from "../_shared/student_access.ts";
+import documentosPiloto from "../_shared/documentos_piloto.json" with { type: "json" };
+
+import { verifyOcrAppCheck } from "./app_check.ts";
 import { runWithTemporaryCleanup } from "./temporary_cleanup.ts";
 
 import {
@@ -18,7 +25,6 @@ const FIREBASE_IDENTITY = resolveFirebaseIdentity(
 );
 
 assertDeploymentIdentity(FIREBASE_IDENTITY, Deno.env.get("SUPABASE_URL"));
-
 const FIREBASE_CERTS_URL =
   "https://www.googleapis.com/robot/v1/metadata/x509/" +
   "securetoken@system.gserviceaccount.com";
@@ -45,7 +51,8 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
 
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
+    "authorization, x-client-info, apikey, content-type, x-firebase-appcheck",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
 let cachedCertificates: Record<string, string> | null = null;
@@ -237,6 +244,7 @@ async function verifyFirebaseIdToken(token: string) {
     issuer: FIREBASE_IDENTITY.issuer,
 
     audience: FIREBASE_IDENTITY.projectId,
+    requiredClaims: ["exp"],
   });
 
   assertFirebaseClaimsIdentity(payload, FIREBASE_IDENTITY);
@@ -3302,6 +3310,7 @@ function buildCourses(blocks: any[]) {
       name,
       credits,
       confidence: anchor.confidence,
+      page: anchor.page,
       position: { centerX: x, centerY: y },
       ...(associationUncertain ? { nameAssociationUncertain: true } : {}),
     };
@@ -3600,8 +3609,12 @@ function buildQualitySummary(courses: any[]) {
 }
 
 async function reserveOcrVisionUsage(
+  projectId: string,
+  period: string,
   userId: string,
-  units = 1,
+  units: number,
+  monthlyLimit: number,
+  documentHash: string,
 ) {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
 
@@ -3614,7 +3627,7 @@ async function reserveOcrVisionUsage(
   }
 
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/rpc/reserve_ocr_vision_usage`,
+    `${supabaseUrl}/rest/v1/rpc/ocr_reservar_documento_piloto`,
     {
       method: "POST",
 
@@ -3627,13 +3640,18 @@ async function reserveOcrVisionUsage(
       },
 
       body: JSON.stringify({
-        p_user_id: userId,
+        p_proyecto: projectId,
+
+        p_periodo: period,
+
+        p_uid: userId,
 
         p_units: units,
 
-        p_monthly_limit: MONTHLY_VISION_LIMIT,
+        p_monthly_limit: monthlyLimit,
 
-        p_daily_limit: DAILY_USER_VISION_LIMIT,
+        p_huella: documentHash,
+
       }),
     },
   );
@@ -3656,7 +3674,7 @@ async function reserveOcrVisionUsage(
     typeof row.daily_used !== "number" ||
     typeof row.daily_remaining !== "number"
   ) {
-    throw new Error("Respuesta inválida de reserve_ocr_vision_usage.");
+    throw new Error("Respuesta inválida de la reserva OCR.");
   }
 
   return {
@@ -3875,10 +3893,38 @@ async function getPdfPageCount(
   return pdf.getPageCount();
 }
 
-export async function handleOcrRequest(req: Request): Promise<Response> {
+export function createOcrHandler({
+  verifyIdentity = verifyFirebaseIdToken,
+  verifyAppCheck = (token) => verifyOcrAppCheck(token, FIREBASE_IDENTITY.projectId),
+  authorizeStudent = (token) => resolveStudentUid(
+      token,
+      studentAccessConfiguration,
+      fetch,
+      "ocr_estudiante_piloto_actual",
+    ),
+}: {
+  verifyIdentity?: (token: string) => Promise<{ uid: string }>;
+  verifyAppCheck?: (token: string) => Promise<void>;
+  authorizeStudent?: (token: string) => Promise<string | null>;
+} = {}) {
+  return (req: Request): Promise<Response> =>
+    handleOcrRequestWithIdentity(req, verifyIdentity, authorizeStudent, verifyAppCheck);
+}
+
+async function handleOcrRequestWithIdentity(
+  req: Request,
+  verifyIdentity: (token: string) => Promise<{ uid: string }>,
+  authorizeStudent: (token: string) => Promise<string | null>,
+  verifyAppCheck: (token: string) => Promise<void>,
+): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
+
+  const sinAcceso = () => Response.json(
+    { ok: false, error: "La cuenta no tiene acceso al OCR." },
+    { status: 403, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
+  );
 
   try {
     if (req.method !== "POST") {
@@ -3888,29 +3934,38 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
       );
     }
 
-    const authorization = req.headers.get("Authorization");
+    const token = req.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+    const attestation = req.headers.get("X-Firebase-AppCheck")?.trim();
 
-    if (!authorization?.startsWith("Bearer ")) {
+    if (!token || !attestation || token.length > 8192 || attestation.length > 8192) {
       return Response.json(
-        { ok: false, error: "Falta autenticación." },
-        { status: 401, headers: corsHeaders },
+        { ok: false, error: "Falta autenticación o atestación de la aplicación." },
+        { status: 401, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
       );
     }
-
-    const token = authorization.substring(7);
 
     let firebaseUid: string;
 
     try {
-      const verified = await verifyFirebaseIdToken(token);
-
+      const verified = await verifyIdentity(token);
+      await verifyAppCheck(attestation);
       firebaseUid = verified.uid;
-    } catch (error) {
-      console.error("Firebase JWT inválido:", error);
+    } catch {
 
       return Response.json(
-        { ok: false, error: "Token Firebase inválido o expirado." },
-        { status: 401, headers: corsHeaders },
+        { ok: false, error: "Credenciales de Firebase inválidas o expiradas." },
+        { status: 401, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
+      );
+    }
+
+    try {
+      if ((await authorizeStudent(token)) !== firebaseUid) {
+        return sinAcceso();
+      }
+    } catch {
+      return Response.json(
+        { ok: false, error: "No fue posible verificar el acceso al OCR." },
+        { status: 503, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
       );
     }
 
@@ -4080,6 +4135,22 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
 
         const documentHash = await sha256Hex(bytes);
 
+        const originalHabilitado =
+          (body.importacionAcademica === "horario" ||
+            body.importacionAcademica === "malla") &&
+          Deno.env.get("EDUFLOW_VISION_DOCUMENTOS_ORIGINALES") === "true";
+        const documentoSintetico = mimeType === "image/png" &&
+          Object.values(documentosPiloto).some(
+            (documento) => documento.sha256 === documentHash,
+          );
+        if (!originalHabilitado && !documentoSintetico) {
+          return Response.json(
+            { ok: false, error: "La importación de documentos originales aún no está habilitada." },
+            { status: 403, headers: corsHeaders },
+          );
+        }
+        if ((await authorizeStudent(token)) !== firebaseUid) return sinAcceso();
+
         const cached = await getCachedOcrResult(documentHash);
 
         if (cached) {
@@ -4214,12 +4285,39 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
           );
         }
 
+        const projectId = Deno.env.get("GOOGLE_CLOUD_PROJECT_ID");
+        const clientEmail = Deno.env.get("GOOGLE_CLOUD_CLIENT_EMAIL");
+        const privateKey = Deno.env.get("GOOGLE_CLOUD_PRIVATE_KEY");
+        const monthlyLimit = Number(Deno.env.get("EDUFLOW_VISION_PILOT_MONTHLY_LIMIT"));
+        const periodo = new Intl.DateTimeFormat("sv-SE", {
+          timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit",
+        }).format(new Date());
+        if (!projectId || !clientEmail || !privateKey ||
+          Deno.env.get("EDUFLOW_VISION_PILOT_ENABLED") !== "true" ||
+          Deno.env.get("EDUFLOW_VISION_BUDGET_VERIFIED") !== `${projectId}:${periodo}` ||
+          !Number.isInteger(monthlyLimit) || monthlyLimit < 1 || monthlyLimit > MONTHLY_VISION_LIMIT) {
+          return Response.json(
+            { ok: false, code: "vision_budget_unavailable", error: "OCR del piloto sin presupuesto vigente verificado." },
+            { status: 503, headers: corsHeaders },
+          );
+        }
+
         const reservation = await reserveOcrVisionUsage(
+          projectId,
+          periodo,
           firebaseUid,
           visionUnits,
+          monthlyLimit,
+          documentHash,
         );
 
         if (!reservation.allowed) {
+          if (reservation.reason === "document_reserved") {
+            return Response.json(
+              { ok: false, error: "Este documento ya tiene un intento de OCR registrado. Consulta el resultado más tarde." },
+              { status: 409, headers: { ...corsHeaders, "Cache-Control": "no-store" } },
+            );
+          }
           const message = reservation.reason === "daily_limit"
             ? "OCR temporalmente bloqueado porque este usuario alcanzó el límite diario interno."
             : "OCR temporalmente bloqueado porque se alcanzó el límite interno mensual de Google Vision.";
@@ -4256,30 +4354,16 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
           visionUnits,
         });
 
-        const projectId = Deno.env.get("GOOGLE_CLOUD_PROJECT_ID");
-
-        const clientEmail = Deno.env.get("GOOGLE_CLOUD_CLIENT_EMAIL");
-
-        const privateKey = Deno.env.get("GOOGLE_CLOUD_PRIVATE_KEY");
-
-        if (!projectId || !clientEmail || !privateKey) {
-          try {
-            await updateOcrUsageStatus(usageId, "failed");
-          } catch (statusError) {
-            console.error(
-              "No se pudo marcar ocr_usage como failed:",
-              statusError,
-            );
-          }
-
-          throw new Error("Faltan secretos de Google Cloud.");
-        }
-
         try {
           const accessToken = await getGoogleAccessToken(
             clientEmail,
             privateKey,
           );
+
+          if ((await authorizeStudent(token)) !== firebaseUid) {
+            await updateOcrUsageStatus(usageId, "failed");
+            return sinAcceso();
+          }
 
           const cleanBase64 = bytesToBase64(bytes);
 
@@ -4417,6 +4501,7 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
           const textParts: string[] = [];
 
           const blocks: any[] = [];
+          const pageSizes: Record<number, { width: number; height: number }> = {};
 
           let detectedPageCount = 0;
 
@@ -4449,10 +4534,19 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
                 : mimeType === "application/pdf"
                 ? responseIndex + 1
                 : detectedPageCount;
+              if (page.width > 0 && page.height > 0) {
+                pageSizes[logicalPageNumber] = {
+                  width: page.width,
+                  height: page.height,
+                };
+              }
 
               (page.blocks ?? []).forEach(
                 (block: any, blockIndex: number) => {
                   const wordItems: any[] = [];
+                const normalizedCoordinates =
+                  !block.boundingBox?.vertices?.length &&
+                  !!block.boundingBox?.normalizedVertices?.length;
 
                   const blockText = (block.paragraphs ?? [])
                     .flatMap((paragraph: any) =>
@@ -4504,6 +4598,7 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
                     confidence: block.confidence ?? null,
 
                     boundingBox: block.boundingBox ?? null,
+                    normalizedCoordinates,
 
                     words: wordItems,
 
@@ -4584,6 +4679,7 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
             text,
 
             pageCount: processedPageCount,
+            pageSizes,
 
             blockCount: blocks.length,
 
@@ -4654,6 +4750,8 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
           }
 
           const temporaryFileDeleted = false;
+
+          if ((await authorizeStudent(token)) !== firebaseUid) return sinAcceso();
 
           return Response.json(
             {
@@ -4735,5 +4833,7 @@ export async function handleOcrRequest(req: Request): Promise<Response> {
     );
   }
 }
+
+export const handleOcrRequest = createOcrHandler();
 
 if (import.meta.main) Deno.serve(handleOcrRequest);

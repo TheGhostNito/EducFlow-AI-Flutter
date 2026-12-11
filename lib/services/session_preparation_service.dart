@@ -67,6 +67,14 @@ class SessionPreparationService {
   ) async {
     _checkValid(isValid);
     await _runStage('ensure_role', () => ensureRole(identity, isValid));
+    await prepareStudent(identity, registration, isValid);
+  }
+
+  Future<void> prepareStudent(
+    SessionUserIdentity identity,
+    RegistrationSessionData? registration,
+    SessionValidityGuard isValid,
+  ) async {
     _checkValid(isValid);
 
     final profile = await _runStage(

@@ -1086,9 +1086,6 @@ class _SubjectGradesPageState extends State<SubjectGradesPage> {
             ),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             inputFormatters: const [DecimalTextInputFormatter(3)],
-            onTapOutside: (_) {
-              FocusManager.instance.primaryFocus?.unfocus();
-            },
             decoration: InputDecoration(
               isDense: true,
               labelText: _espanol ? 'Hipótesis' : 'What if',

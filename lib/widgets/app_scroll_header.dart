@@ -8,6 +8,7 @@ class AppScrollHeader extends StatelessWidget {
     this.leading,
     this.trailing,
     this.opaqueBackground = false,
+    this.passThroughBackground = false,
   });
 
   final double progress;
@@ -15,6 +16,7 @@ class AppScrollHeader extends StatelessWidget {
   final Widget? leading;
   final Widget? trailing;
   final bool opaqueBackground;
+  final bool passThroughBackground;
 
   @override
   Widget build(BuildContext context) {
@@ -37,49 +39,56 @@ class AppScrollHeader extends StatelessWidget {
       normalizedProgress,
     );
 
-    final Widget content = Container(
-      padding: EdgeInsets.fromLTRB(
-        12 + safeArea.left,
-        safeArea.top + 7,
-        12 + safeArea.right,
-        9,
-      ),
-      decoration: BoxDecoration(
-        color: oscuro
-            ? (opaqueBackground
-                  ? const Color(0xFF18181C)
-                  : const Color(0xEB18181C))
-            : (opaqueBackground ? Colors.white : const Color(0xE8FFFFFF)),
-        border: Border(
-          bottom: BorderSide(
-            color: oscuro ? const Color(0xAA303036) : const Color(0xAAE3E6ED),
-          ),
+    final decoration = BoxDecoration(
+      color: oscuro
+          ? (opaqueBackground
+                ? const Color(0xFF18181C)
+                : const Color(0xEB18181C))
+          : (opaqueBackground ? Colors.white : const Color(0xE8FFFFFF)),
+      border: Border(
+        bottom: BorderSide(
+          color: oscuro ? const Color(0xAA303036) : const Color(0xAAE3E6ED),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: oscuro ? const Color(0x26000000) : const Color(0x120F172A),
-            blurRadius: 20,
-            offset: const Offset(0, 6),
-          ),
-        ],
       ),
+      boxShadow: [
+        BoxShadow(
+          color: oscuro ? const Color(0x26000000) : const Color(0x120F172A),
+          blurRadius: 20,
+          offset: const Offset(0, 6),
+        ),
+      ],
+    );
+    final padding = EdgeInsets.fromLTRB(
+      12 + safeArea.left,
+      safeArea.top + 7,
+      12 + safeArea.right,
+      9,
+    );
+    final Widget content = Container(
+      padding: passThroughBackground
+          ? padding.add(decoration.padding)
+          : padding,
+      decoration: passThroughBackground ? null : decoration,
       child: SizedBox(
         height: 46,
         child: Row(
           children: [
             if (leading != null) ...[leading!, const SizedBox(width: 10)],
             Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: oscuro
-                      ? const Color(0xFFF8FAFC)
-                      : const Color(0xFF111827),
-                  fontSize: 19,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.4,
+              child: IgnorePointer(
+                ignoring: passThroughBackground,
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: oscuro
+                        ? const Color(0xFFF8FAFC)
+                        : const Color(0xFF111827),
+                    fontSize: 19,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.4,
+                  ),
                 ),
               ),
             ),
@@ -100,7 +109,18 @@ class AppScrollHeader extends StatelessWidget {
           // El desenfoque nativo producía manchas de color con Impeller en
           // Android al animar el encabezado sobre listas. El fondo ya tiene
           // opacidad suficiente para conservar la separación visual.
-          child: content,
+          child: passThroughBackground
+              ? Stack(
+                  children: [
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: DecoratedBox(decoration: decoration),
+                      ),
+                    ),
+                    content,
+                  ],
+                )
+              : content,
         ),
       ),
     );

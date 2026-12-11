@@ -6,6 +6,7 @@ import 'package:eduflow_ai/pages/grades/subject_grades_page.dart';
 import 'package:eduflow_ai/pages/grades/grades_page.dart';
 import 'package:eduflow_ai/pages/grades/widgets/grade_input_dialogs.dart';
 import 'package:eduflow_ai/services/notas_service.dart';
+import 'package:eduflow_ai/widgets/app_viewport.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -740,6 +741,7 @@ Widget _dialogHost({
   required Future<Object?> Function(BuildContext context) onPressed,
 }) {
   return MaterialApp(
+    builder: (context, child) => AppViewport(child: child!),
     home: Scaffold(
       body: Builder(
         builder: (context) => Center(

@@ -478,9 +478,7 @@ class _SubjectEditPanelState extends State<SubjectEditPanel> {
 
     final String currentValue = start ? current.horaInicio : current.horaFin;
 
-    final bool usar24Horas = _timeFormatService.use24HourFormat(context);
-
-    final TimeOfDay? selected = await showTimePicker(
+    final TimeOfDay? selected = await _timeFormatService.pickTime(
       context: context,
       initialTime: _parseTime(currentValue),
       helpText: widget.spanish
@@ -488,14 +486,6 @@ class _SubjectEditPanelState extends State<SubjectEditPanel> {
           : (start ? 'Start time' : 'End time'),
       cancelText: widget.spanish ? 'Cancelar' : 'Cancel',
       confirmText: widget.spanish ? 'Aceptar' : 'OK',
-      builder: (pickerContext, child) {
-        final MediaQueryData mediaQuery = MediaQuery.of(pickerContext);
-
-        return MediaQuery(
-          data: mediaQuery.copyWith(alwaysUse24HourFormat: usar24Horas),
-          child: child!,
-        );
-      },
     );
 
     if (!mounted || selected == null) {
@@ -1258,10 +1248,6 @@ class _SubjectEditPanelState extends State<SubjectEditPanel> {
             controller: blockRoomController,
             enabled: !widget.saving,
 
-            onTapOutside: (_) {
-              FocusManager.instance.primaryFocus?.unfocus();
-            },
-
             onChanged: (value) {
               _changeBlockRoom(index, value);
             },
@@ -1448,10 +1434,6 @@ class _SubjectEditPanelState extends State<SubjectEditPanel> {
       enabled: !widget.saving,
       keyboardType: keyboardType,
       inputFormatters: inputFormatters,
-
-      onTapOutside: (_) {
-        FocusManager.instance.primaryFocus?.unfocus();
-      },
 
       onChanged: (_) {
         if (_showErrors) {

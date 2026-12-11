@@ -45,6 +45,46 @@ void main() {
     expect(server.httpStatus, 503);
   });
 
+  test(
+    'un 403 del plugin de atestación se identifica antes de inferir conexión',
+    () {
+      final diagnostics = AiFailureDiagnostics.from(
+        FirebaseException(
+          plugin: 'firebase_app_check',
+          code: 'unknown',
+          message: 'Network is unreachable. Error returned from API. code: 403 body: detalle privado',
+        ),
+      );
+
+      expect(diagnostics.category, AiFailureCategory.appCheck);
+      expect(diagnostics.httpStatus, 403);
+      expect(diagnostics.backendStatus, 'PERMISSION_DENIED');
+      expect(diagnostics.retryable, isFalse);
+      expect(
+        diagnostics.userMessage(spanish: true),
+        contains('verificar esta instalación'),
+      );
+      expect(
+        diagnostics.toSafeLog().toString(),
+        isNot(contains('detalle privado')),
+      );
+    },
+  );
+
+  test('un fallo sin respuesta de App Check conserva el origen y permite reintentar', () {
+    final diagnostics = AiFailureDiagnostics.from(
+      FirebaseException(
+        plugin: 'firebase_app_check',
+        code: 'unknown',
+        message: 'Network is unreachable',
+      ),
+    );
+
+    expect(diagnostics.category, AiFailureCategory.appCheck);
+    expect(diagnostics.httpStatus, isNull);
+    expect(diagnostics.retryable, isTrue);
+  });
+
   test('entrega mensaje específico y seguro para cuota', () {
     final diagnostics = AiFailureDiagnostics.from(
       QuotaExceeded('quota con identificadores internos'),

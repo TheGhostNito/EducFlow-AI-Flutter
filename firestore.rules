@@ -3,11 +3,43 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    match /educflowAccesoEstudiantil/{userId} {
+      allow get: if request.auth != null && request.auth.uid == userId;
+    }
+
     match /usuarios/{userId} {
 
       function esPropietario() {
         return request.auth != null
-          && request.auth.uid == userId;
+          && request.auth.uid == userId
+          && accesoEstudiantilVigente();
+      }
+
+      function accesoEstudiantilVigente() {
+        let marca = /databases/$(database)/documents/educflowAccesoEstudiantil/$(userId);
+        let control = /databases/$(database)/documents/educflowControl/piloto;
+        let participante = /databases/$(database)/documents/educflowPilotoAdulto/$(userId);
+        return exists(control)
+          && (get(control).data.restringido == false
+            || (get(control).data.restringido == true
+              && exists(participante)
+              && get(participante).data.autorizado == true
+              && get(participante).data.estudianteSuperior == true))
+          && fueraDeMantenimiento(get(control).data)
+          && (!exists(marca) || (get(marca).data.estado == 'reactivado'
+          && get(marca).data.epoch is string
+          && request.auth.token.educflow_access_epoch == get(marca).data.epoch
+          && request.auth.token.auth_time is int
+          && get(marca).data.tokensDesde is int
+          && request.auth.token.auth_time > get(marca).data.tokensDesde));
+      }
+
+      function fueraDeMantenimiento(control) {
+        let ventana = control.get('mantenimiento', null);
+        return ventana == null || (ventana is map
+          && ventana.inicio is timestamp && ventana.fin is timestamp
+          && ventana.inicio < ventana.fin
+          && (request.time < ventana.inicio || request.time >= ventana.fin));
       }
 
       allow read: if esPropietario();

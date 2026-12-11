@@ -9,10 +9,9 @@
 La copia permite preparar y probar cambios locales, pero no certifica por sí
 sola que sea idéntica a la versión actualmente desplegada. Antes de desplegar se
 debe volver a comparar con el Dashboard o con metadatos de la versión remota.
-`index.ts` conserva la lógica recuperada y solo añade la orquestación de
-limpieza temporal, puntos de prueba y tres aserciones de tipo sin efecto en
-tiempo de ejecución necesarias para que la fuente recuperada supere
-`deno check`.
+`index.ts` conserva el procesamiento y la limpieza del objeto temporal. La
+integración verifica Firebase Auth, App Check y la admisión al
+piloto antes de acceder a Storage y a la caché.
 
 ## Identidad Firebase por entorno
 
@@ -28,26 +27,47 @@ tiempo de ejecución necesarias para que la fuente recuperada supere
 La lista es cerrada. Los valores vacíos, múltiples o desconocidos impiden que
 la función se inicie. Además, la función cruza esa identidad con el project ref
 de `SUPABASE_URL`: Testing y Producción no pueden intercambiar sus identidades
-aunque el secreto se configure incorrectamente. La variable no cambia el contrato HTTP, el parser de
-mallas, la propiedad por UID, las cuotas ni la limpieza temporal.
+aunque el secreto se configure incorrectamente.
 
-## Configuración requerida en Supabase Testing
+## Configuración requerida por entorno
 
-Antes de desplegar o consumir Vision se debe confirmar, sin exponer valores:
+Para desplegar el endpoint cerrado, confirmar:
 
 - secretos automáticos `SUPABASE_URL` y `SUPABASE_SERVICE_ROLE_KEY`;
-- `EDUFLOW_FIREBASE_PROJECT_ID=eduflow-ai-testing`;
-- `GOOGLE_CLOUD_PROJECT_ID`, `GOOGLE_CLOUD_CLIENT_EMAIL` y
-  `GOOGLE_CLOUD_PRIVATE_KEY` correspondientes a una cuenta con el permiso
-  mínimo necesario para Vision;
+- `EDUFLOW_FIREBASE_PROJECT_ID=educflow-ai` en Producción y `eduflow-ai-testing` en Testing;
+- `ocr_estudiante_piloto_actual()` de la migración `202612040022`. El RPC
+  requiere la identidad académica vigente y el piloto restringido activo;
+- la atestación de App Check para los App IDs Android y Web del mismo proyecto.
+  `app_check.ts` valida firma, emisor, audiencia, vigencia y App ID con
+  las claves públicas rotativas de Firebase;
 - bucket privado `ocr-temp` y políticas de carga/borrado que limiten la primera
   carpeta al UID Firebase autenticado;
-- tablas `ocr_cache`, `ocr_usage`, `ocr_monthly_usage`,
-  `ocr_daily_user_usage` y RPC `reserve_ocr_vision_usage` con los permisos
-  validados por `supabase/tests/ocr_backend_testing_validation.sql`.
+- tablas `ocr_cache` y `ocr_usage`, migración `202612040020` para los límites
+  y migración `202612040029` para `ocr_reservar_documento_piloto`. Una reserva
+  persistida impide que la misma huella vuelva a obtener cupo en ese proyecto
+  consumidor. Si el resultado queda incierto y no existe caché, reconciliar
+  primero los registros con Google Cloud antes de considerar otro intento;
+- `EDUFLOW_VISION_PILOT_ENABLED` ausente o `false`. La activación requiere una
+  ventana autorizada, las credenciales de Vision y presupuesto vigente.
+- `EDUFLOW_VISION_DOCUMENTOS_ORIGINALES` ausente o `false` hasta autorizar una
+  ventana con horarios y mallas originales. La autorización de la importación
+  exige además la identidad, App Check, la admisión al piloto y la reserva
+  compartida de Vision. Un PDF se contabiliza por todas sus páginas cuando no
+  existe un resultado en caché.
 
-Los secretos de una Edge Function no pueden certificarse mediante una consulta
-SQL y nunca deben imprimirse. Su presencia debe revisarse en el inventario de
-secretos del proyecto Testing; la autenticación real se valida después con un
-ID token emitido por Firebase Testing. Las pruebas unitarias solo validan la
-selección estricta de issuer/audience y no sustituyen esa comprobación.
+La app entrega el archivo original únicamente al flujo privado de Cloud
+Vision. `gemini-academico` admite referencias numéricas reconstruidas en la app
+para las importaciones. Su puerta `EDUFLOW_GEMINI_DOCUMENTOS_DEPURADOS` requiere
+una activación independiente y la acreditación Free del proyecto. La respuesta
+se vincula a los datos OCR en la revisión de la app.
+La [ampliación de la ventana puntual](../../production/20261209_ventana_importacion_documentos.sql)
+permite reservar una sola operación de importación por autorización, usando
+la misma cuenta, vigencia y controles de la prueba existente.
+
+El gateway del destino autorizado debe entregar el token Firebase a Edge con
+`verify_jwt=false` para esta función. La función autentica antes de procesar.
+
+Comprobar `verify_jwt=false` en el inventario remoto y HTTP 401 desde Edge
+ante credenciales ausentes o inválidas. La sonda autenticada puede usar un
+bucket deliberadamente inválido y esperar 400 tras pasar los controles, sin
+leer Storage, reservar ni llamar a Vision.

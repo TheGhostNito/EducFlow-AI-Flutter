@@ -1,15 +1,23 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:ionicons/ionicons.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show Supabase;
 
 import '../../models/asignatura.dart';
 import '../../models/evaluacion.dart';
 import '../../models/notificacion_app.dart';
 import '../../models/tarea.dart';
 import '../../services/asignaturas_service.dart';
+import '../../services/comunicaciones_estudiantiles_service.dart';
+import '../ayuda/conversacion_reporte_ayuda.dart';
 import '../../services/evaluaciones_service.dart';
+import '../../services/notification_badge_service.dart';
 import '../../services/notification_feed_service.dart';
+import '../../services/sincronizacion_ayuda.dart';
 import '../../services/notification_state_service.dart';
+import '../../services/repositorio_panel_administrativo.dart';
 import '../../services/tareas_service.dart';
 import '../../services/time_format_service.dart';
 import '../../services/translation_service.dart';
@@ -18,6 +26,7 @@ import '../../widgets/app_reveal.dart';
 import '../../widgets/app_scroll_header.dart';
 import '../../widgets/app_status_snackbar.dart';
 import '../../core/auth/auth_service.dart';
+import '../../core/auth/session_controller.dart';
 import '../../models/perfil_usuario.dart';
 import '../../services/perfil_service.dart';
 import '../../services/horario_conflict_service.dart';
@@ -66,9 +75,12 @@ class _NotificationsPageState extends State<NotificationsPage> {
   List<NotificacionApp> _notificaciones = [];
 
   bool _cargando = true;
+  bool _abriendoConversacionAyuda = false;
   bool _error = false;
   bool _procesandoTodas = false;
   bool _initialPayloadProcessed = false;
+  NotificationBadgeService? _badge;
+  List<NotificacionApp> _comunicacionesActuales = const [];
 
   double _progresoHeader = 0;
 
@@ -90,7 +102,13 @@ class _NotificationsPageState extends State<NotificationsPage> {
       .where((n) => n.grupo == GrupoNotificacionApp.anterior)
       .toList();
 
-  int get _cantidadNoLeidas => _notificaciones.where((n) => !n.leida).length;
+  int get _cantidadNoLeidas => ComunicacionesEstudiantiles.contarNoLeidas(
+    _notificaciones,
+    _badge?.actividadesAyudaSinLeer ?? 0,
+  );
+  bool get _puedeMarcarTodas =>
+      !_procesandoTodas &&
+      _notificaciones.any((n) => !n.leida && !_esAvisoAyuda(n));
 
   @override
   void initState() {
@@ -100,11 +118,17 @@ class _NotificationsPageState extends State<NotificationsPage> {
     _timeFormatService.addListener(_actualizarPantalla);
     _scrollController.addListener(_escucharScroll);
 
+    if (SessionController.differentiatedSession) {
+      final badge = _badge = NotificationBadgeService.instance;
+      badge.start();
+      badge.addListener(_actualizarComunicaciones);
+    }
     _cargarDatos();
   }
 
   @override
   void dispose() {
+    _badge?.removeListener(_actualizarComunicaciones);
     _translationService.removeListener(_actualizarPantalla);
     _timeFormatService.removeListener(_actualizarPantalla);
     _scrollController.removeListener(_escucharScroll);
@@ -148,6 +172,22 @@ class _NotificationsPageState extends State<NotificationsPage> {
   // =========================================================
   // CARGA
   // =========================================================
+
+  void _actualizarComunicaciones() {
+    final comunicaciones = _badge?.comunicaciones ?? const <NotificacionApp>[];
+    if (!mounted || identical(_comunicacionesActuales, comunicaciones)) {
+      return;
+    }
+    _comunicacionesActuales = comunicaciones;
+    setState(
+      () => _notificaciones = [
+        ..._comunicacionesActuales,
+        ..._notificaciones.where(
+          (aviso) => !aviso.id.startsWith('comunicacion-'),
+        ),
+      ],
+    );
+  }
 
   Future<void> _cargarDatos({bool silencioso = false}) async {
     if (!silencioso && mounted) {
@@ -208,7 +248,8 @@ class _NotificationsPageState extends State<NotificationsPage> {
         _asignaturas = asignaturas;
         _tareas = tareas;
         _evaluaciones = evaluaciones;
-        _notificaciones = aplicadas;
+        _comunicacionesActuales = _badge?.comunicaciones ?? const [];
+        _notificaciones = [..._comunicacionesActuales, ...aplicadas];
         _error = false;
       });
 
@@ -233,6 +274,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
   }
 
   Future<void> _refrescar() async {
+    SincronizacionAyuda.instance.invalidar();
     await _cargarDatos(silencioso: true);
   }
 
@@ -553,7 +595,10 @@ class _NotificationsPageState extends State<NotificationsPage> {
   }
 
   Future<void> _marcarTodasComoLeidas() async {
-    if (_cantidadNoLeidas == 0 || _procesandoTodas) {
+    final pendientes = _notificaciones.where(
+      (n) => !n.leida && !_esAvisoAyuda(n),
+    );
+    if (pendientes.isEmpty || _procesandoTodas) {
       return;
     }
 
@@ -564,13 +609,13 @@ class _NotificationsPageState extends State<NotificationsPage> {
     setState(() {
       _procesandoTodas = true;
       _notificaciones = _notificaciones
-          .map((n) => n.copyWith(leida: true))
+          .map((n) => _esAvisoAyuda(n) ? n : n.copyWith(leida: true))
           .toList();
     });
 
     try {
       await _stateService.marcarTodasComoLeidas(
-        anteriores.where((n) => !n.leida).map((n) => n.id),
+        anteriores.where((n) => !n.leida && !_esAvisoAyuda(n)).map((n) => n.id),
       );
 
       if (!mounted) {
@@ -579,8 +624,8 @@ class _NotificationsPageState extends State<NotificationsPage> {
 
       _mostrarEstado(
         mensaje: _espanol
-            ? 'Todas las notificaciones quedaron como leídas.'
-            : 'All notifications were marked as read.',
+            ? 'Se actualizaron las notificaciones seleccionadas.'
+            : 'The selected notifications were updated.',
         tipo: AppStatusType.success,
       );
     } catch (_) {
@@ -671,8 +716,39 @@ class _NotificationsPageState extends State<NotificationsPage> {
   // ABRIR CONTENIDO DE UNA NOTIFICACIÓN
   // =========================================================
 
+  bool _esAvisoAyuda(NotificacionApp n) =>
+      ComunicacionesEstudiantiles.esAvisoAyuda(n);
+
   Future<void> _abrirNotificacion(NotificacionApp notificacion) async {
     HapticFeedback.selectionClick();
+
+    if (_esAvisoAyuda(notificacion)) {
+      if (_abriendoConversacionAyuda) return;
+      final sesion = SessionController.instance;
+      final ticket = sesion.captureTicket();
+      final id = notificacion.referenciaId;
+      if (ticket == null || id == null) return;
+      final cliente = Supabase.instance.client;
+      bool vigente() => sesion.isCurrentTicket(ticket);
+      final rpc = consultaAyudaSupabase(cliente, vigente: vigente);
+      _abriendoConversacionAyuda = true;
+      try {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => ConversacionReporteAyuda(
+              id: id,
+              repositorio: AyudaEstudiantilRpc(rpc),
+              adjuntos: AdjuntosAyudaSupabase(cliente, rpc, vigente: vigente),
+              soporte: false,
+            ),
+          ),
+        );
+      } finally {
+        _abriendoConversacionAyuda = false;
+        if (mounted && vigente()) SincronizacionAyuda.instance.invalidar();
+      }
+      return;
+    }
 
     await _marcarComoLeida(notificacion);
 
@@ -717,7 +793,24 @@ class _NotificationsPageState extends State<NotificationsPage> {
         break;
 
       case TipoNotificacionApp.recordatorio:
+        break;
       case TipoNotificacionApp.sistema:
+        if (notificacion.id.startsWith('comunicacion-')) {
+          await showDialog<void>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: Text(notificacion.titulo),
+              scrollable: true,
+              content: SelectableText(notificacion.mensaje),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: Text(_espanol ? 'Cerrar' : 'Close'),
+                ),
+              ],
+            ),
+          );
+        }
         break;
     }
   }
@@ -1808,7 +1901,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       case TipoNotificacionApp.recordatorio:
         return _espanol ? 'RECORDATORIO' : 'REMINDER';
       case TipoNotificacionApp.sistema:
-        return 'EDUFLOW';
+        return 'EducFlow AI';
     }
   }
 
@@ -1997,7 +2090,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
   }
 
   Widget _buildReadAllButton(bool oscuro) {
-    final bool habilitado = _cantidadNoLeidas > 0 && !_procesandoTodas;
+    final bool habilitado = _puedeMarcarTodas;
 
     return AppPressable(
       scale: habilitado ? 0.9 : 1,
@@ -2061,7 +2154,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
   }
 
   Widget _buildCompactReadAllButton(bool oscuro) {
-    final bool habilitado = _cantidadNoLeidas > 0 && !_procesandoTodas;
+    final bool habilitado = _puedeMarcarTodas;
 
     return AppPressable(
       scale: habilitado ? 0.86 : 1,
@@ -2392,7 +2485,10 @@ class _NotificationsPageState extends State<NotificationsPage> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      notificacion.mensaje,
+                      notificacion.mostrarMensaje(
+                        (hora) =>
+                            _timeFormatService.formatStoredTime(context, hora),
+                      ),
                       style: TextStyle(
                         color: oscuro
                             ? const Color(0xFFA9B1BF)
@@ -2405,32 +2501,35 @@ class _NotificationsPageState extends State<NotificationsPage> {
                 ),
               ),
               const SizedBox(width: 4),
-              Column(
-                children: [
-                  _buildSmallAction(
-                    oscuro: oscuro,
-                    icon: notificacion.leida
-                        ? Icons.mark_email_unread_outlined
-                        : Icons.drafts_outlined,
-                    tooltip: notificacion.leida
-                        ? (_espanol ? 'Marcar como no leída' : 'Mark as unread')
-                        : (_espanol ? 'Marcar como leída' : 'Mark as read'),
-                    onTap: () {
-                      _alternarEstado(notificacion);
-                    },
-                  ),
-                  const SizedBox(height: 4),
-                  _buildSmallAction(
-                    oscuro: oscuro,
-                    icon: Icons.delete_outline_rounded,
-                    tooltip: _espanol ? 'Ocultar' : 'Hide',
-                    danger: true,
-                    onTap: () {
-                      _eliminarNotificacion(notificacion);
-                    },
-                  ),
-                ],
-              ),
+              if (!_esAvisoAyuda(notificacion))
+                Column(
+                  children: [
+                    _buildSmallAction(
+                      oscuro: oscuro,
+                      icon: notificacion.leida
+                          ? Icons.mark_email_unread_outlined
+                          : Icons.drafts_outlined,
+                      tooltip: notificacion.leida
+                          ? (_espanol
+                                ? 'Marcar como no leída'
+                                : 'Mark as unread')
+                          : (_espanol ? 'Marcar como leída' : 'Mark as read'),
+                      onTap: () {
+                        _alternarEstado(notificacion);
+                      },
+                    ),
+                    const SizedBox(height: 4),
+                    _buildSmallAction(
+                      oscuro: oscuro,
+                      icon: Icons.delete_outline_rounded,
+                      tooltip: _espanol ? 'Ocultar' : 'Hide',
+                      danger: true,
+                      onTap: () {
+                        _eliminarNotificacion(notificacion);
+                      },
+                    ),
+                  ],
+                ),
             ],
           ),
         ),

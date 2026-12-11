@@ -8,6 +8,7 @@ import 'package:eduflow_ai/models/malla_import_review.dart';
 import 'package:eduflow_ai/models/malla_multimodal_review.dart';
 import 'package:eduflow_ai/pages/dashboard/dashboard_page.dart';
 import 'package:eduflow_ai/pages/ocr/malla_curricular_page.dart';
+import 'package:eduflow_ai/pages/settings/settings_page.dart';
 import 'package:eduflow_ai/services/beta_notice_service.dart';
 import 'package:eduflow_ai/services/malla_curricular_service.dart';
 import 'package:eduflow_ai/services/malla_multimodal_persistence_service.dart';
@@ -104,6 +105,52 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('el perfil lleva a Ajustes y Ayuda aparece al final', (
+    tester,
+  ) async {
+    final session = _readySession();
+    addTearDown(() async {
+      session.controller.dispose();
+      await session.auth.close();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DashboardPage(
+          sessionController: session.controller,
+          betaNoticeService: const _NoBetaNotice(),
+          initialLoadOverride: () async {},
+          mallaCurricularService: _FakeMallaGateway(testingEnabled: false),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find
+          .byWidgetPredicate((widget) => widget is PopupMenuButton)
+          .hitTestable()
+          .first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Ajustes'), findsOneWidget);
+    expect(find.text('Centro de Ayuda'), findsNothing);
+    await tester.tap(find.text('Ajustes'));
+    await tester.pumpAndSettle();
+
+    final ajustes = find.byType(SettingsPage);
+    final centro = find.text('Centro de Ayuda');
+    expect(ajustes, findsOneWidget);
+    await tester.scrollUntilVisible(
+      centro,
+      260,
+      scrollable: find
+          .descendant(of: ajustes, matching: find.byType(Scrollable))
+          .first,
+    );
+    await tester.pumpAndSettle();
+    expect(centro.hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, skip: !SessionController.differentiatedSession);
+
   test('guard compartido bloquea release y proyectos incorrectos', () {
     const policy = MallaMultimodalTestingConfig(requested: true);
     bool allows({
@@ -192,7 +239,9 @@ class _FakeMallaGateway implements MallaCurricularGateway {
   Future<MallaCurricular?> cargar() async => null;
 
   @override
-  Future<MallaImportReview?> cargarRevisionMultimodal() async {
+  Future<MallaImportReview?> cargarRevisionMultimodal({
+    String? expectedMallaId,
+  }) async {
     multimodalLoads++;
     return null;
   }
@@ -240,11 +289,20 @@ class _FakeMallaGateway implements MallaCurricularGateway {
   }) => throw StateError('El acceso Testing no debe gestionar relaciones.');
 
   @override
+  Future<MallaImportReview> decidirCertificacion({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  }) => throw StateError('El acceso Testing no debe gestionar relaciones.');
+
+  @override
   Future<MallaImportReview> decidirMembresiaCertificacion({
     required String mallaId,
     required String certificationId,
     required String courseId,
     required MallaProposalDecision decision,
+    MallaImportReview? review,
   }) => throw StateError('El acceso Testing no debe gestionar relaciones.');
 
   @override
@@ -274,7 +332,11 @@ class _FakeMallaGateway implements MallaCurricularGateway {
       throw StateError('El acceso Testing no debe eliminar mallas.');
 
   @override
-  Future<void> cambiarEstado(RamoMalla ramo, String estado) async {}
+  Future<void> cambiarEstado(
+    RamoMalla ramo,
+    String estado, {
+    required MallaCurricular malla,
+  }) async {}
 
   @override
   Future<MallaCurricular> editarRamo(

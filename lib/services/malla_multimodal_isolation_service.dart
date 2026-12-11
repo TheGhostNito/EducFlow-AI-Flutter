@@ -4,6 +4,7 @@ import 'package:firebase_ai/firebase_ai.dart';
 import 'package:flutter/foundation.dart';
 
 import 'ai_service.dart';
+import 'gemini_autorizado.dart';
 import 'malla_multimodal_review_service.dart';
 import 'ocr_file_picker_service.dart';
 
@@ -111,48 +112,45 @@ class FirebaseMallaMultimodalIsolationClient
         MallaMultimodalIsolationClient,
         MallaMultimodalAcademicIsolationClient {
   FirebaseMallaMultimodalIsolationClient({
-    GenerativeModel? plainModel,
-    GenerativeModel? minimalSchemaModel,
-    GenerativeModel? academicSchemaModel,
-    GenerativeModel? academicContextModel,
-  }) : _plainModel = plainModel ?? _createPlainModel(),
-       _minimalSchemaModel = minimalSchemaModel ?? _createMinimalSchemaModel(),
-       _academicSchemaModel =
-           academicSchemaModel ?? _createAcademicSchemaModel(),
-       _academicContextModel =
-           academicContextModel ?? _createAcademicContextModel();
+    this.plainModel,
+    this.minimalSchemaModel,
+    this.academicSchemaModel,
+    this.academicContextModel,
+  });
 
-  final GenerativeModel _plainModel;
-  final GenerativeModel _minimalSchemaModel;
-  final GenerativeModel _academicSchemaModel;
-  final GenerativeModel _academicContextModel;
+  final GenerativeModel? plainModel;
+  final GenerativeModel? minimalSchemaModel;
+  final GenerativeModel? academicSchemaModel;
+  final GenerativeModel? academicContextModel;
 
   static const String _minimalPrompt =
       'Confirma brevemente que puedes observar el documento en el campo result.';
 
-  static GenerativeModel _createPlainModel() =>
-      FirebaseAI.googleAI().generativeModel(model: AiService.modelName);
+  static GenerativeModel _createPlainModel() => crearModeloGemini(
+    model: AiService.modelName,
+    operacion: OperacionGemini.malla,
+  );
 
-  static GenerativeModel _createMinimalSchemaModel() =>
-      FirebaseAI.googleAI().generativeModel(
-        model: AiService.modelName,
-        generationConfig: _minimalGenerationConfig,
-      );
+  static GenerativeModel _createMinimalSchemaModel() => crearModeloGemini(
+    model: AiService.modelName,
+    operacion: OperacionGemini.malla,
+    generationConfig: _minimalGenerationConfig,
+  );
 
-  static GenerativeModel _createAcademicSchemaModel() =>
-      FirebaseAI.googleAI().generativeModel(
-        model: AiService.modelName,
-        generationConfig: _academicSchemaOnlyGenerationConfig,
-      );
+  static GenerativeModel _createAcademicSchemaModel() => crearModeloGemini(
+    model: AiService.modelName,
+    operacion: OperacionGemini.malla,
+    generationConfig: _academicSchemaOnlyGenerationConfig,
+  );
 
-  static GenerativeModel _createAcademicContextModel() =>
-      FirebaseAI.googleAI().generativeModel(
-        model: AiService.modelName,
-        generationConfig: _academicContextGenerationConfig,
-        systemInstruction: Content.system(
-          FirebaseMallaMultimodalModelClient.systemInstructionText,
-        ),
-      );
+  static GenerativeModel _createAcademicContextModel() => crearModeloGemini(
+    model: AiService.modelName,
+    operacion: OperacionGemini.malla,
+    generationConfig: _academicContextGenerationConfig,
+    systemInstruction: Content.system(
+      FirebaseMallaMultimodalModelClient.systemInstructionText,
+    ),
+  );
 
   static final GenerationConfig _minimalGenerationConfig = GenerationConfig(
     responseMimeType: 'application/json',
@@ -190,7 +188,7 @@ class FirebaseMallaMultimodalIsolationClient
   @override
   Future<MallaMultimodalModelResponse> runWithoutSchema(OcrPickedFile file) =>
       _generate(
-        _plainModel,
+        plainModel ?? _createPlainModel(),
         file,
         'Describe en una frase breve qué tipo de documento académico aparece.',
       );
@@ -198,18 +196,26 @@ class FirebaseMallaMultimodalIsolationClient
   @override
   Future<MallaMultimodalModelResponse> runWithMinimalSchema(
     OcrPickedFile file,
-  ) => _generate(_minimalSchemaModel, file, _minimalPrompt);
+  ) => _generate(
+    minimalSchemaModel ?? _createMinimalSchemaModel(),
+    file,
+    _minimalPrompt,
+  );
 
   @override
   Future<MallaMultimodalModelResponse> runWithAcademicSchema(
     OcrPickedFile file,
-  ) => _generate(_academicSchemaModel, file, _minimalPrompt);
+  ) => _generate(
+    academicSchemaModel ?? _createAcademicSchemaModel(),
+    file,
+    _minimalPrompt,
+  );
 
   @override
   Future<MallaMultimodalModelResponse> runWithAcademicContextAndMinimalSchema(
     OcrPickedFile file,
   ) => _generate(
-    _academicContextModel,
+    academicContextModel ?? _createAcademicContextModel(),
     file,
     FirebaseMallaMultimodalModelClient.buildAcademicPrompt(
       candidates: _controlledCandidates,

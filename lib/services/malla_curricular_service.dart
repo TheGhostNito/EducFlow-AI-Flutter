@@ -1,4 +1,5 @@
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/config/backend_config.dart';
@@ -10,13 +11,16 @@ import 'malla_multimodal_persistence_service.dart';
 import 'malla_multimodal_testing_fixture.dart';
 import 'ocr_document_service.dart';
 import 'ocr_file_picker_service.dart';
+import 'ocr_request_headers.dart';
 
 abstract interface class MallaCurricularGateway {
   bool get multimodalPersistenceEnabled;
   bool get multimodalTestingSampleEnabled;
   Future<bool> existe();
   Future<MallaCurricular?> cargar();
-  Future<MallaImportReview?> cargarRevisionMultimodal();
+  Future<MallaImportReview?> cargarRevisionMultimodal({
+    String? expectedMallaId,
+  });
   Future<MallaCurricular> procesar(
     OcrDocumentResult upload, {
     required String fileName,
@@ -36,11 +40,19 @@ abstract interface class MallaCurricularGateway {
     required MallaProposalDecision decision,
   });
 
+  Future<MallaImportReview> decidirCertificacion({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  });
+
   Future<MallaImportReview> decidirMembresiaCertificacion({
     required String mallaId,
     required String certificationId,
     required String courseId,
     required MallaProposalDecision decision,
+    MallaImportReview? review,
   });
   Future<MallaImportReview> decidirRequisitoAcademico({
     required String mallaId,
@@ -59,7 +71,11 @@ abstract interface class MallaCurricularGateway {
     required int? minimumLevel,
   });
   Future<void> eliminarMallaConfirmada(String mallaId);
-  Future<void> cambiarEstado(RamoMalla ramo, String estado);
+  Future<void> cambiarEstado(
+    RamoMalla ramo,
+    String estado, {
+    required MallaCurricular malla,
+  });
   Future<MallaCurricular> editarRamo(
     MallaCurricular malla,
     RamoMalla ramo, {
@@ -69,7 +85,14 @@ abstract interface class MallaCurricularGateway {
   });
 }
 
-class MallaCurricularService implements MallaCurricularGateway {
+abstract interface class MallaCurricularWriteAccess {
+  Listenable get writeChanges;
+  MallaWritePhase? writePhase(String mallaId);
+  bool requiresRefresh(MallaImportReview review);
+}
+
+class MallaCurricularService
+    implements MallaCurricularGateway, MallaCurricularWriteAccess {
   MallaCurricularService({
     FirebaseAuth? auth,
     SupabaseClient? client,
@@ -167,9 +190,13 @@ class MallaCurricularService implements MallaCurricularGateway {
   }
 
   @override
-  Future<MallaImportReview?> cargarRevisionMultimodal() async {
+  Future<MallaImportReview?> cargarRevisionMultimodal({
+    String? expectedMallaId,
+  }) async {
     try {
-      return await _multimodalPersistence.load();
+      return await _multimodalPersistence.load(
+        expectedMallaId: expectedMallaId,
+      );
     } on PostgrestException catch (error) {
       if (error.code == 'P0002') return null;
       rethrow;
@@ -188,14 +215,19 @@ class MallaCurricularService implements MallaCurricularGateway {
     if (token == null || token.isEmpty) {
       throw StateError('No se pudo autenticar el procesamiento OCR.');
     }
+    final headers = await ocrRequestHeaders(token);
+    if (_auth.currentUser?.uid != user.uid) {
+      throw StateError('La sesión cambió durante el procesamiento.');
+    }
     final response = await _client.functions.invoke(
       'ocr-process',
       body: {
         'bucket': upload.bucket,
         'path': upload.path,
         'mimeType': upload.mimeType,
+        'importacionAcademica': 'malla',
       },
-      headers: {'Authorization': 'Bearer $token'},
+      headers: headers,
     );
     if (_auth.currentUser?.uid != user.uid) {
       throw StateError('La sesión cambió durante el procesamiento.');
@@ -203,6 +235,7 @@ class MallaCurricularService implements MallaCurricularGateway {
     final visionResult = MallaOcrParser.parse(
       response.data,
       fileName: fileName,
+      permitirSinRamos: multimodalPersistenceEnabled,
     );
     if (!multimodalPersistenceEnabled) {
       return visionResult;
@@ -215,6 +248,7 @@ class MallaCurricularService implements MallaCurricularGateway {
       file: originalFile,
       visionPayload: visionPayload,
       visionResult: visionResult,
+      documentoOriginal: true,
     );
     if (_auth.currentUser?.uid != user.uid) {
       throw StateError('La sesión cambió durante el procesamiento.');
@@ -240,13 +274,17 @@ class MallaCurricularService implements MallaCurricularGateway {
         );
       }
     }
-    await _client.rpc(
-      'confirmar_malla_curricular',
-      params: {
-        'p_expected_uid': uid,
-        'p_archivo_nombre': preview.archivoNombre,
-        'p_ramos': [for (final ramo in preview.ramos) ramo.toPayload()],
-      },
+    await _multimodalPersistence.runCurriculumWrite(
+      uid,
+      '',
+      () => _client.rpc(
+        'confirmar_malla_curricular',
+        params: {
+          'p_expected_uid': uid,
+          'p_archivo_nombre': preview.archivoNombre,
+          'p_ramos': [for (final ramo in preview.ramos) ramo.toPayload()],
+        },
+      ),
     );
     if (_auth.currentUser?.uid != uid) {
       throw StateError('La sesión cambió durante el guardado.');
@@ -300,16 +338,31 @@ class MallaCurricularService implements MallaCurricularGateway {
   );
 
   @override
+  Future<MallaImportReview> decidirCertificacion({
+    required String mallaId,
+    required String certificationId,
+    required MallaProposalDecision decision,
+    MallaImportReview? review,
+  }) => _multimodalPersistence.decideCertification(
+    mallaId: mallaId,
+    certificationId: certificationId,
+    decision: decision,
+    review: review,
+  );
+
+  @override
   Future<MallaImportReview> decidirMembresiaCertificacion({
     required String mallaId,
     required String certificationId,
     required String courseId,
     required MallaProposalDecision decision,
+    MallaImportReview? review,
   }) => _multimodalPersistence.decideMembership(
     mallaId: mallaId,
     certificationId: certificationId,
     courseId: courseId,
     decision: decision,
+    review: review,
   );
 
   @override
@@ -352,18 +405,44 @@ class MallaCurricularService implements MallaCurricularGateway {
       _multimodalPersistence.deleteConfirmed(mallaId);
 
   @override
-  Future<void> cambiarEstado(RamoMalla ramo, String estado) async {
+  Listenable get writeChanges => _multimodalPersistence.writeCoordinator;
+
+  @override
+  MallaWritePhase? writePhase(String mallaId) =>
+      _multimodalPersistence.writePhase(mallaId);
+
+  @override
+  bool requiresRefresh(MallaImportReview review) =>
+      _multimodalPersistence.requiresRefresh(review);
+
+  @override
+  Future<void> cambiarEstado(
+    RamoMalla ramo,
+    String estado, {
+    required MallaCurricular malla,
+  }) async {
     if (!const {'pendiente', 'en_curso', 'aprobada'}.contains(estado)) {
       throw ArgumentError('Estado académico inválido.');
     }
-    await _client.rpc(
-      'cambiar_estado_ramo_malla',
-      params: {
-        'p_expected_uid': _uid,
-        'p_ramo_id': ramo.id,
-        'p_estado': estado,
-      },
+    if (malla.id.isEmpty || !malla.ramos.contains(ramo)) {
+      throw ArgumentError('La asignatura no pertenece a la malla indicada.');
+    }
+    final uid = _uid;
+    await _multimodalPersistence.runCurriculumWrite(
+      uid,
+      malla.id,
+      () => _client.rpc(
+        'cambiar_estado_ramo_malla',
+        params: {
+          'p_expected_uid': uid,
+          'p_ramo_id': ramo.id,
+          'p_estado': estado,
+        },
+      ),
     );
+    if (_auth.currentUser?.uid != uid) {
+      throw StateError('La sesión cambió durante la edición.');
+    }
     ramo.estado = estado;
   }
 
@@ -376,19 +455,23 @@ class MallaCurricularService implements MallaCurricularGateway {
     required bool confirmarSinCodigo,
   }) async {
     final uid = _uid;
-    await _client.rpc(
-      'editar_ramo_malla',
-      params: {
-        'p_expected_uid': uid,
-        'p_malla_id': malla.id,
-        'p_ramo_id': ramo.id,
-        'p_nombre': ramo.nombre,
-        'p_codigo': ramo.codigo,
-        'p_creditos': ramo.creditos,
-        'p_semestre': ramo.semestre,
-        'p_confirmar_revision': confirmarRevision,
-        'p_codigo_duplicado_verificado': codigoDuplicadoVerificado,
-      },
+    await _multimodalPersistence.runCurriculumWrite(
+      uid,
+      malla.id,
+      () => _client.rpc(
+        'editar_ramo_malla',
+        params: {
+          'p_expected_uid': uid,
+          'p_malla_id': malla.id,
+          'p_ramo_id': ramo.id,
+          'p_nombre': ramo.nombre,
+          'p_codigo': ramo.codigo,
+          'p_creditos': ramo.creditos,
+          'p_semestre': ramo.semestre,
+          'p_confirmar_revision': confirmarRevision,
+          'p_codigo_duplicado_verificado': codigoDuplicadoVerificado,
+        },
+      ),
     );
     if (_auth.currentUser?.uid != uid) {
       throw StateError('La sesión cambió durante la edición.');

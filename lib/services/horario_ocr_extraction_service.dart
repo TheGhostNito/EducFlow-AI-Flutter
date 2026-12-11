@@ -1,15 +1,20 @@
 import 'dart:convert';
 
-import 'package:firebase_ai/firebase_ai.dart';
+import 'package:firebase_ai/firebase_ai.dart' hide FunctionResponse;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/horario_ocr_result.dart';
 import 'ai_service.dart';
+import 'gemini_autorizado.dart';
+import 'horario_ocr_attempt.dart';
+import 'horario_ocr_failure.dart';
 import 'horario_ocr_validation_service.dart';
+import 'horario_documento_depurado.dart';
 import 'ocr_document_service.dart';
 import 'ocr_file_picker_service.dart';
+import 'ocr_request_headers.dart';
 
 class HorarioOcrVisionResponse {
   const HorarioOcrVisionResponse({
@@ -24,7 +29,10 @@ class HorarioOcrVisionResponse {
 }
 
 abstract interface class HorarioOcrVisionGateway {
-  Future<HorarioOcrVisionResponse> extract(OcrDocumentResult upload);
+  Future<HorarioOcrVisionResponse> extract(
+    OcrDocumentResult upload, {
+    HorarioOcrAttempt? attempt,
+  });
 }
 
 class SupabaseHorarioOcrVisionGateway implements HorarioOcrVisionGateway {
@@ -36,38 +44,66 @@ class SupabaseHorarioOcrVisionGateway implements HorarioOcrVisionGateway {
   final SupabaseClient _client;
 
   @override
-  Future<HorarioOcrVisionResponse> extract(OcrDocumentResult upload) async {
+  Future<HorarioOcrVisionResponse> extract(
+    OcrDocumentResult upload, {
+    HorarioOcrAttempt? attempt,
+  }) async {
     final user = _auth.currentUser;
-    if (user == null) throw StateError('Inicia sesión antes de procesar.');
-    final token = await user.getIdToken();
-    if (token == null || token.isEmpty) {
-      throw StateError('No se pudo autenticar el procesamiento OCR.');
+    if (user == null) throw HorarioOcrFailure.sessionUnavailable;
+    final Map<String, String> headers;
+    try {
+      headers = await HorarioOcrFailure.at(
+        HorarioOcrStage.authentication,
+        () async {
+          final token = await user.getIdToken();
+          if (token == null || token.isEmpty) {
+            throw HorarioOcrFailure.sessionUnavailable;
+          }
+          attempt?.ensureCurrent();
+          return ocrRequestHeaders(token);
+        },
+      );
+    } finally {
+      // A slow token lookup must not start a new network request after expiry.
+      attempt?.ensureCurrent();
+    }
+    if (_auth.currentUser?.uid != user.uid) {
+      throw HorarioOcrFailure.sessionChanged;
     }
 
     // Reutiliza el endpoint Vision ya protegido. El parser curricular que el
     // endpoint adjunta a la respuesta se ignora por completo en esta ruta.
-    final response = await _client.functions.invoke(
-      'ocr-process',
-      body: {
-        'bucket': upload.bucket,
-        'path': upload.path,
-        'mimeType': upload.mimeType,
-      },
-      headers: {'Authorization': 'Bearer $token'},
-    );
+    attempt?.remoteDispatched(HorarioOcrStage.vision);
+    final FunctionResponse response;
+    try {
+      response = await _client.functions.invoke(
+        'ocr-process',
+        body: {
+          'bucket': upload.bucket,
+          'path': upload.path,
+          'mimeType': upload.mimeType,
+          'importacionAcademica': 'horario',
+        },
+        headers: headers,
+      );
+    } on FunctionsHttpException catch (error) {
+      if (confirmsNoVisionDispatch(error)) attempt?.remoteCompleted();
+      rethrow;
+    }
+    if (response.status != 200) {
+      throw const FormatException('Estado de respuesta OCR no reconocido.');
+    }
+    attempt?.remoteCompleted();
+    attempt?.ensureCurrent();
     if (_auth.currentUser?.uid != user.uid) {
-      throw StateError('La sesión cambió durante el procesamiento.');
+      throw HorarioOcrFailure.sessionChanged;
     }
     if (response.data is! Map) {
       throw const FormatException('Vision devolvió una respuesta inválida.');
     }
     final payload = Map<String, dynamic>.from(response.data as Map);
     if (payload['ok'] != true) {
-      throw StateError(
-        payload['message']?.toString() ??
-            payload['error']?.toString() ??
-            'Vision no pudo procesar el horario.',
-      );
+      throw HorarioOcrFailure.visionRejected;
     }
     final hash = payload['documentHash']?.toString().trim() ?? '';
     final pageCount = _integer(payload['pageCount']);
@@ -83,6 +119,23 @@ class SupabaseHorarioOcrVisionGateway implements HorarioOcrVisionGateway {
     );
   }
 
+  @visibleForTesting
+  static bool confirmsNoVisionDispatch(FunctionsHttpException error) {
+    final body = error.details;
+    if (body is! Map || body['ok'] != false) return false;
+    return switch (error.status) {
+      400 || 401 || 403 || 413 => true,
+      503 => body['code'] == 'vision_budget_unavailable',
+      429 =>
+        body['quotaBlocked'] == true &&
+            const {
+              'daily_limit',
+              'monthly_limit',
+            }.contains(body['quotaReason']),
+      _ => false,
+    };
+  }
+
   int? _integer(Object? value) {
     if (value is int) return value;
     if (value is num && value == value.roundToDouble()) return value.toInt();
@@ -95,11 +148,13 @@ class HorarioOcrModelRequest {
     required this.bytes,
     required this.mimeType,
     required this.visionContext,
+    this.copiaRevisada = false,
   });
 
   final Uint8List bytes;
   final String mimeType;
   final Map<String, Object?> visionContext;
+  final bool copiaRevisada;
 }
 
 class HorarioOcrModelResponse {
@@ -168,14 +223,16 @@ class HorarioOcrRunOutcome {
 }
 
 abstract interface class HorarioOcrModelClient {
-  Future<HorarioOcrModelResponse> extract(HorarioOcrModelRequest request);
+  Future<HorarioOcrModelResponse> extract(
+    HorarioOcrModelRequest request, {
+    HorarioOcrAttempt? attempt,
+  });
 }
 
 class FirebaseHorarioOcrModelClient implements HorarioOcrModelClient {
-  FirebaseHorarioOcrModelClient({GenerativeModel? model})
-    : _model = model ?? _createModel();
+  FirebaseHorarioOcrModelClient({this.model});
 
-  final GenerativeModel _model;
+  final GenerativeModel? model;
 
   static const int maxOutputTokens = 8192;
 
@@ -247,9 +304,11 @@ Todo resultado requiere revisión humana antes de guardarse.
     },
   );
 
-  static GenerativeModel _createModel() =>
-      FirebaseAI.googleAI().generativeModel(
+  static GenerativeModel _createModel({List<List<int>>? documentoAcademico}) =>
+      crearModeloGemini(
         model: AiService.modelName,
+        operacion: OperacionGemini.horario,
+        documentoAcademico: documentoAcademico,
         generationConfig: GenerationConfig(
           maxOutputTokens: maxOutputTokens,
           responseMimeType: 'application/json',
@@ -292,24 +351,51 @@ ${jsonEncode(visionContext)}
 
   @override
   Future<HorarioOcrModelResponse> extract(
-    HorarioOcrModelRequest request,
-  ) async {
-    final response = await _model.generateContent([
-      Content.multi([
-        InlineDataPart(request.mimeType, request.bytes),
-        TextPart(buildPrompt(request.visionContext)),
-      ]),
-    ]);
+    HorarioOcrModelRequest request, {
+    HorarioOcrAttempt? attempt,
+  }) async {
+    final sintetico = esDocumentoGeminiPiloto(
+      OperacionGemini.horario,
+      request.bytes,
+    );
+    final documento = sintetico
+        ? null
+        : HorarioDocumentoDepurado(request.visionContext);
+    if (documento != null && documento.filas.isEmpty) {
+      attempt?.remoteCompleted();
+      return HorarioOcrModelResponse(
+        json: jsonEncode(documento.restaurar(null)),
+      );
+    }
+    final response =
+        await (model ?? _createModel(documentoAcademico: documento?.filas))
+            .generateContent([
+              if (sintetico)
+                Content.multi([InlineDataPart(request.mimeType, request.bytes)])
+              else
+                Content.text('Organizar referencias del horario'),
+            ]);
+    attempt?.remoteCompleted();
+    attempt?.ensureCurrent();
     final finishReason = response.candidates.isEmpty
         ? null
         : response.candidates.first.finishReason?.toJson();
-    if (finishReason == FinishReason.maxTokens.toJson()) {
-      throw const FormatException(
-        'Gemini interrumpió la extracción al alcanzar MAX_TOKENS.',
-      );
+    if (documento == null && finishReason == FinishReason.maxTokens.toJson()) {
+      throw HorarioOcrFailure.truncated;
+    }
+    final texto = response.text ?? '';
+    Object? referencias;
+    if (documento != null && finishReason != FinishReason.maxTokens.toJson()) {
+      try {
+        referencias = jsonDecode(texto);
+      } on FormatException {
+        // El original permanece disponible para completar la revisión.
+      }
     }
     return HorarioOcrModelResponse(
-      json: response.text ?? '',
+      json: documento == null
+          ? texto
+          : jsonEncode(documento.restaurar(referencias)),
       promptTokens: response.usageMetadata?.promptTokenCount,
       outputTokens: response.usageMetadata?.candidatesTokenCount,
       totalTokens: response.usageMetadata?.totalTokenCount,
@@ -327,6 +413,7 @@ abstract interface class HorarioOcrExtractor {
   Future<HorarioOcrRunOutcome> extractWithDiagnostics({
     required OcrDocumentResult upload,
     required OcrPickedFile originalFile,
+    HorarioOcrAttempt? attempt,
   });
 }
 
@@ -359,28 +446,54 @@ class HorarioOcrExtractionService implements HorarioOcrExtractor {
   Future<HorarioOcrRunOutcome> extractWithDiagnostics({
     required OcrDocumentResult upload,
     required OcrPickedFile originalFile,
+    HorarioOcrAttempt? attempt,
   }) async {
-    final vision = await _visionGateway.extract(upload);
+    Future<HorarioOcrVisionResponse> readVision() =>
+        _visionGateway.extract(upload, attempt: attempt);
+    final vision = await (attempt == null
+        ? HorarioOcrFailure.at(HorarioOcrStage.vision, readVision)
+        : attempt.wait(
+            HorarioOcrStage.vision,
+            attempt.timeouts.vision,
+            readVision,
+          ));
+    attempt?.ensureCurrent();
     final context = buildCompactVisionContext(vision.payload);
-    final model = await _modelClient.extract(
-      HorarioOcrModelRequest(
-        bytes: originalFile.bytes,
-        mimeType: originalFile.mimeType,
-        visionContext: context,
-      ),
-    );
-    if (model.json.trim().isEmpty) {
-      throw const FormatException('Gemini no devolvió JSON de horario.');
+    Future<HorarioOcrModelResponse> readGemini() async {
+      attempt?.remoteDispatched(HorarioOcrStage.gemini);
+      try {
+        return await _modelClient.extract(
+          HorarioOcrModelRequest(
+            bytes: originalFile.bytes,
+            mimeType: originalFile.mimeType,
+            visionContext: context,
+            copiaRevisada: originalFile.copiaRevisada,
+          ),
+          attempt: attempt,
+        );
+      } on QuotaExceeded {
+        attempt?.remoteCompleted();
+        rethrow;
+      }
     }
-    final decoded = jsonDecode(model.json);
-    if (decoded is! Map) {
-      throw const FormatException('Gemini no devolvió un objeto de horario.');
-    }
-    final result = _validationService.validate(
-      Map<String, dynamic>.from(decoded),
-      documentHash: vision.documentHash,
-      pageCount: vision.pageCount,
-    );
+
+    final model = await (attempt == null
+        ? HorarioOcrFailure.at(HorarioOcrStage.gemini, readGemini)
+        : attempt.wait(
+            HorarioOcrStage.gemini,
+            attempt.timeouts.gemini,
+            readGemini,
+          ));
+    attempt?.ensureCurrent();
+    final result = await HorarioOcrFailure.at(HorarioOcrStage.validation, () {
+      final decoded = jsonDecode(model.json);
+      if (decoded is! Map<String, dynamic>) throw const FormatException();
+      return _validationService.validate(
+        decoded,
+        documentHash: vision.documentHash,
+        pageCount: vision.pageCount,
+      );
+    });
     final monthly = _usage(vision.payload['monthlyUsage']);
     final daily = _usage(vision.payload['dailyUsage']);
     return HorarioOcrRunOutcome(

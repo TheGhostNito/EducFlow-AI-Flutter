@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:eduflow_ai/models/horario_ocr_result.dart';
@@ -7,7 +8,9 @@ import 'package:eduflow_ai/pages/schedule/horario_ocr_diagnostic_page.dart';
 import 'package:eduflow_ai/services/horario_ocr_document_service.dart';
 import 'package:eduflow_ai/services/horario_importacion_service.dart';
 import 'package:eduflow_ai/services/horario_ocr_extraction_service.dart';
+import 'package:eduflow_ai/services/horario_ocr_failure.dart';
 import 'package:eduflow_ai/services/ocr_file_picker_service.dart';
+import 'package:firebase_ai/firebase_ai.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -45,6 +48,110 @@ void main() {
     expect(find.byKey(const Key('horario-ocr-vision-result')), findsNothing);
     expect(find.byKey(const Key('horario-ocr-gemini-result')), findsNothing);
   });
+
+  testWidgets('tras un HTTP fallido conserva el archivo y permite reintentar', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(500, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const sensitive = 'Bearer privado persona@example.com JSON del proveedor';
+    final pending = Completer<void>();
+    final gateway = _FakeGateway()..beforeExtract = () => pending.future;
+    final logs = <Map<String, Object?>>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HorarioOcrDiagnosticPage(
+          spanish: true,
+          gateway: gateway,
+          writesEnabled: false,
+          failureLogger: (failure) => logs.add(failure.toSafeLog()),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const Key('horario-ocr-select-document')));
+    await tester.pumpAndSettle();
+    final analyze = find.byKey(const Key('horario-ocr-process-document'));
+    await tester.tap(analyze);
+    await tester.pump();
+    expect(find.text('Analizando…'), findsOneWidget);
+    expect(tester.widget<FilledButton>(analyze).onPressed, isNull);
+
+    pending.completeError(
+      HorarioOcrFailure.from(
+        const FunctionsHttpException(
+          status: 429,
+          details: {'error': sensitive},
+        ),
+        stage: HorarioOcrStage.vision,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Se alcanzó un límite de análisis. Inténtalo más tarde.'),
+      findsOneWidget,
+    );
+    expect(find.text('Analizando…'), findsNothing);
+    expect(find.text('horario_2024.png'), findsOneWidget);
+    expect(tester.widget<FilledButton>(analyze).onPressed, isNotNull);
+    expect(find.textContaining(sensitive), findsNothing);
+    expect(find.textContaining('FunctionsHttpException'), findsNothing);
+    expect(logs.single['code'], 'http_429');
+    expect(logs.toString(), isNot(contains(sensitive)));
+
+    gateway.beforeExtract = null;
+    await tester.tap(analyze);
+    await tester.pumpAndSettle();
+    expect(gateway.extractCalls, 2);
+    expect(find.text('Revisar horario'), findsOneWidget);
+    expect(find.byKey(const Key('horario-ocr-error')), findsNothing);
+  });
+
+  for (final (stage, error, message) in [
+    (
+      HorarioOcrStage.upload,
+      TimeoutException('private connection details'),
+      'Check your connection and try again.',
+    ),
+    (
+      HorarioOcrStage.gemini,
+      FirebaseAIException('Server Error [503]: private provider body'),
+      'Gemini could not interpret the schedule right now.',
+    ),
+    (
+      HorarioOcrStage.validation,
+      const FormatException('private JSON fragment'),
+      'We did not get a usable schedule result. Try again or choose another document.',
+    ),
+  ]) {
+    testWidgets('muestra un mensaje seguro para ${stage.name}', (tester) async {
+      tester.view.physicalSize = const Size(500, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final gateway = _FakeGateway()
+        ..beforeExtract = () =>
+            HorarioOcrFailure.at<void>(stage, () => throw error);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HorarioOcrDiagnosticPage(
+            spanish: false,
+            gateway: gateway,
+            writesEnabled: false,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('horario-ocr-select-document')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('horario-ocr-process-document')));
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+      expect(find.textContaining('private'), findsNothing);
+      expect(find.text('Analyzing…'), findsNothing);
+    });
+  }
 
   testWidgets(
     'muestra Vision, Gemini y Portafolio como sesiones fechadas sin guardar',
@@ -197,6 +304,7 @@ void main() {
 class _FakeGateway implements HorarioOcrDocumentGateway {
   int pickCalls = 0;
   int extractCalls = 0;
+  Future<void> Function()? beforeExtract;
 
   @override
   Future<OcrPickedFile?> pickDocument() async {
@@ -214,6 +322,7 @@ class _FakeGateway implements HorarioOcrDocumentGateway {
     OcrPickedFile file,
   ) async {
     extractCalls++;
+    await beforeExtract?.call();
     return HorarioOcrRunOutcome(
       visionContext: const {
         'pageCount': 2,

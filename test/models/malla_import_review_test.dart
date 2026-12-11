@@ -862,7 +862,13 @@ void main() {
       memberships: [selected, excluded, rejected, pending],
     );
     final review = MallaImportReview(
-      malla: MallaCurricular(id: '', ramos: const []),
+      malla: MallaCurricular(
+        id: '',
+        ramos: [
+          for (var i = 1; i <= 4; i++)
+            RamoMalla(id: 'course-$i', nombre: 'Asignatura $i', semestre: 1),
+        ],
+      ),
       periodType: 'semester',
       periodCount: 1,
       periodEvidence: const [],
@@ -920,6 +926,60 @@ void main() {
     expect(review.pendingCount, 1);
     expect(review.suggestionCount, 1);
   });
+
+  for (final initial in [
+    MallaProposalDecision.pending,
+    MallaProposalDecision.rejected,
+  ]) {
+    test(
+      'confirma individualmente una asociación ${initial.name} del borrador',
+      () {
+        final selected = MallaCertificationMembershipProposal(
+          courseId: 'selected',
+          basis: 'container',
+          evidence: const ['Contenedor verificado'],
+        )..decision = initial;
+        final other = MallaCertificationMembershipProposal(
+          courseId: 'other',
+          basis: 'container',
+          evidence: const [],
+        )..decision = MallaProposalDecision.pending;
+        final certification = MallaCertificationProposal(
+          id: 'cert',
+          name: 'Certificación',
+          evidence: const ['Contenedor'],
+          memberships: [selected, other],
+        );
+        final review = MallaImportReview(
+          malla: MallaCurricular(
+            id: '',
+            ramos: [
+              RamoMalla(id: 'selected', nombre: 'Seleccionada', semestre: 1),
+              RamoMalla(id: 'other', nombre: 'Otra', semestre: 1),
+            ],
+          ),
+          periodType: 'semester',
+          periodCount: 1,
+          periodEvidence: const [],
+          geminiCourseIds: const {},
+          courseChanges: const [],
+          prerequisites: const [],
+          certifications: [certification],
+          academicRequirements: const [],
+          globalPending: const [],
+          deduplicatedAdditionalCourses: const [],
+        );
+        review.acceptCertificationSelection(certification, [selected]);
+        review.acceptCertificationMembership(certification, other);
+        expect(certification.decision, MallaProposalDecision.suggested);
+        expect(selected.decision, initial);
+        review.acceptCertificationMembership(certification, selected);
+        expect(certification.decision, MallaProposalDecision.accepted);
+        expect(selected.decision, MallaProposalDecision.accepted);
+        expect(other.decision, MallaProposalDecision.pending);
+      },
+    );
+  }
 
   test('seis pendientes del contador producen seis atenciones accesibles', () {
     final integrated = MallaImportReviewBuilder.integrate(

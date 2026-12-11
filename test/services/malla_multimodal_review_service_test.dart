@@ -1602,7 +1602,7 @@ void main() {
 
       expect(outcome.failure, MallaMultimodalFailureKind.invalidRequest);
       expect(outcome.diagnostics.provider, 'gemini_developer_api');
-      expect(outcome.diagnostics.model, 'gemini-3.5-flash');
+      expect(outcome.diagnostics.model, 'gemini-3.5-flash-lite');
       expect(outcome.diagnostics.stage, 'generate_content');
       expect(outcome.diagnostics.httpStatus, 400);
       expect(outcome.diagnostics.backendStatus, 'INVALID_ARGUMENT');

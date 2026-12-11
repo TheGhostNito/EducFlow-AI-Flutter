@@ -259,6 +259,24 @@ class MallaMultimodalWriteDiagnosticService
       );
     }
 
+    final coordinator = MallaWriteCoordinator.shared;
+    final operation = coordinator.begin((
+      project: '${_firebaseProjectIdProvider()}/$_supabaseProjectRef',
+      uid: identity.uid,
+      mallaId: ownMallaId,
+    ));
+    try {
+      return await _runWithWriteAccess(identity, ownMallaId, foreignId);
+    } finally {
+      coordinator.finish(operation);
+    }
+  }
+
+  Future<MallaWriteDiagnosticResult> _runWithWriteAccess(
+    MallaWriteFirebaseIdentity identity,
+    String ownMallaId,
+    String foreignId,
+  ) async {
     final before = _asMap(
       await _rpc.invoke('obtener_malla_multimodal', {
         'p_expected_uid': identity.uid,

@@ -15,17 +15,33 @@ import 'services/notification_service.dart';
 import 'services/theme_service.dart';
 import 'services/time_format_service.dart';
 import 'services/translation_service.dart';
+import 'widgets/app_viewport.dart';
 import 'widgets/web_app_frame.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  AppEnvironmentConfig.validateSupabaseUrl(BackendConfig.supabaseUrl);
+  if (BackendConfig.supabasePublishableKey.isEmpty) {
+    throw StateError('Falta la clave publicable de Supabase.');
+  }
+  final testing =
+      AppEnvironmentConfig.environment == EducFlowEnvironment.testing;
+  if (kIsWeb &&
+      (testing != const bool.fromEnvironment('EDUFLOW_WEB_TESTING') ||
+          (testing &&
+              !const {
+                'localhost',
+                '127.0.0.1',
+                '::1',
+              }.contains(Uri.base.host)))) {
+    throw StateError('El perfil Web Testing requiere una URL local.');
+  }
   await AppEnvironmentConfig.validateNativeEnvironment();
-  await Firebase.initializeApp(options: AppEnvironmentConfig.firebaseOptions);
+  final firebaseOptions = AppEnvironmentConfig.firebaseOptions;
+  AppEnvironmentConfig.validateFirebase(firebaseOptions);
+  await Firebase.initializeApp(options: firebaseOptions);
   AppEnvironmentConfig.validateFirebase(Firebase.app().options);
-  AppEnvironmentConfig.validateSupabaseProjectRef(
-    BackendConfig.supabaseProjectRef,
-  );
   await Supabase.initialize(
     url: BackendConfig.supabaseUrl,
     publishableKey: BackendConfig.supabasePublishableKey,
@@ -47,7 +63,9 @@ Future<void> main() async {
     },
   );
   await FirebaseAppCheck.instance.activate(
-    providerWeb: kDebugMode
+    providerWeb:
+        kDebugMode ||
+            const String.fromEnvironment('EDUFLOW_APP_ENVIRONMENT') == 'testing'
         ? WebDebugProvider()
         : ReCaptchaEnterpriseProvider(
             '6LdGGaYtAAAAAGORi9HkV80j_msD4ew0hj6GhSfy',
@@ -92,7 +110,10 @@ class EducFlowApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: ThemeService.instance,
+      animation: Listenable.merge([
+        ThemeService.instance,
+        TranslationService.instance,
+      ]),
       builder: (context, _) {
         return MaterialApp(
           title: 'EducFlow AI',
@@ -103,13 +124,16 @@ class EducFlowApp extends StatelessWidget {
                     : const Color(0xFFF5F7FB))
               : null,
           debugShowCheckedModeBanner: false,
-          builder: (context, child) => AutofillGroup(
-            onDisposeAction: AutofillContextAction.cancel,
-            child: WebAppFrame(
-              dark: ThemeService.instance.isDarkMode,
-              child: child!,
-            ),
-          ),
+          builder: (context, child) =>
+              TimeFormatService.instance.applyToMediaQuery(
+                AutofillGroup(
+                  onDisposeAction: AutofillContextAction.cancel,
+                  child: WebAppFrame(
+                    dark: ThemeService.instance.isDarkMode,
+                    child: AppViewport(child: child!),
+                  ),
+                ),
+              ),
 
           locale: TranslationService.instance.isSpanish
               ? const Locale('es', 'CL')

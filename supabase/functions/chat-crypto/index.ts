@@ -1,3 +1,8 @@
+import {
+  resolveStudentUid,
+  StudentAccessUnavailable,
+} from "../_shared/student_access.ts";
+
 const ALGORITHM = "aes-256-gcm";
 const VERSION = 1;
 
@@ -38,154 +43,14 @@ function jsonResponse(
   );
 }
 
-// ======================================================
-// SUPABASE
-// ======================================================
+async function authenticateFirebaseUser(req: Request): Promise<string | null> {
+  const authorization = req.headers.get("Authorization");
+  if (!authorization?.startsWith("Bearer ")) return null;
+  const token = authorization.slice(7).trim();
+  if (!token) return null;
 
-function getSupabaseUrl(): string {
-  const url = Deno.env.get("SUPABASE_URL");
-
-  if (!url) {
-    throw new Error(
-      "SUPABASE_URL no configurada.",
-    );
-  }
-
-  return url;
-}
-
-function getPublishableKey(): string {
-  const keysJson = Deno.env.get(
-    "SUPABASE_PUBLISHABLE_KEYS",
-  );
-
-  if (keysJson) {
-    try {
-      const keys = JSON.parse(
-        keysJson,
-      ) as Record<
-        string,
-        unknown
-      >;
-
-      const defaultKey = keys.default;
-
-      if (
-        typeof defaultKey ===
-          "string" &&
-        defaultKey.length > 0
-      ) {
-        return defaultKey;
-      }
-
-      const firstKey = Object.values(
-        keys,
-      ).find(
-        (value) =>
-          typeof value ===
-            "string" &&
-          value.length > 0,
-      );
-
-      if (
-        typeof firstKey ===
-          "string"
-      ) {
-        return firstKey;
-      }
-    } catch {
-      throw new Error(
-        "SUPABASE_PUBLISHABLE_KEYS inválida.",
-      );
-    }
-  }
-
-  // Compatibilidad local.
-  const fallback = Deno.env.get(
-    "SUPABASE_PUBLISHABLE_KEY",
-  );
-
-  if (fallback) {
-    return fallback;
-  }
-
-  throw new Error(
-    "No existe una publishable key de Supabase.",
-  );
-}
-
-// ======================================================
-// AUTENTICACIÓN FIREBASE
-// ======================================================
-
-async function authenticateFirebaseUser(
-  req: Request,
-): Promise<string | null> {
-  const authorization = req.headers.get(
-    "Authorization",
-  );
-
-  if (
-    !authorization ||
-    !authorization.startsWith(
-      "Bearer ",
-    )
-  ) {
-    return null;
-  }
-
-  const token = authorization
-    .slice(7)
-    .trim();
-
-  if (!token) {
-    return null;
-  }
-
-  /*
-   * Enviamos el Firebase ID Token
-   * al Data API de Supabase.
-   *
-   * Supabase valida el token mediante
-   * la integración Third-Party Auth
-   * configurada para Firebase.
-   *
-   * Solo si PostgreSQL reconoce al
-   * usuario devolvemos su UID.
-   */
-  const response = await fetch(
-    `${getSupabaseUrl()}/rest/v1/rpc/current_educflow_firebase_uid`,
-    {
-      method: "POST",
-
-      headers: {
-        apikey: getPublishableKey(),
-
-        Authorization: `Bearer ${token}`,
-
-        "Content-Type": "application/json",
-
-        Accept: "application/json",
-      },
-
-      body: "{}",
-    },
-  );
-
-  if (!response.ok) {
-    return null;
-  }
-
-  const uid = await response.json();
-
-  if (
-    typeof uid !== "string" ||
-    !isValidUid(uid)
-  ) {
-    return null;
-  }
-
-  return uid;
+  const uid = await resolveStudentUid(token);
+  return uid && isValidUid(uid) ? uid : null;
 }
 
 // ======================================================
@@ -848,6 +713,9 @@ export default {
         400,
       );
     } catch (error) {
+      if (error instanceof StudentAccessUnavailable) {
+        return jsonResponse({ error: error.message }, 503);
+      }
       console.error(
         "chat-crypto:",
         error instanceof Error ? error.message : "Error desconocido",

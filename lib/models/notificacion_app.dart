@@ -10,6 +10,7 @@ class NotificacionApp {
     required this.titulo,
     required this.mensaje,
     required this.fechaEvento,
+    this.mensajeConHoras,
     this.horaEvento,
     this.referenciaId,
     this.asignaturaId,
@@ -26,6 +27,10 @@ class NotificacionApp {
 
   final String titulo;
   final String mensaje;
+  final String Function(String Function(String))? mensajeConHoras;
+
+  String mostrarMensaje(String Function(String) formatearHora) =>
+      mensajeConHoras?.call(formatearHora) ?? mensaje;
 
   /// Fecha académica a la que pertenece la notificación.
   final DateTime fechaEvento;
@@ -103,6 +108,7 @@ class NotificacionApp {
       grupo: grupo ?? this.grupo,
       titulo: titulo ?? this.titulo,
       mensaje: mensaje ?? this.mensaje,
+      mensajeConHoras: mensaje == null ? mensajeConHoras : null,
       fechaEvento: fechaEvento ?? this.fechaEvento,
       horaEvento: horaEvento ?? this.horaEvento,
       referenciaId: referenciaId ?? this.referenciaId,

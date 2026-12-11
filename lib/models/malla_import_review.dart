@@ -424,20 +424,32 @@ class MallaImportReview {
     MallaCertificationProposal certification,
     Iterable<MallaCertificationMembershipProposal> selected,
   ) {
-    if (!certifications.contains(certification) ||
-        certification.decision == MallaProposalDecision.pending ||
-        certification.decision == MallaProposalDecision.rejected) {
-      return;
-    }
-    if (certification.decision == MallaProposalDecision.suggested) {
-      certification.decision = MallaProposalDecision.accepted;
-    }
     for (final membership in selected) {
-      if (certification.memberships.contains(membership) &&
-          membership.decision == MallaProposalDecision.suggested) {
-        membership.decision = MallaProposalDecision.accepted;
+      if (membership.decision == MallaProposalDecision.suggested) {
+        acceptCertificationMembership(certification, membership);
       }
     }
+  }
+
+  bool canAcceptCertificationMembership(
+    MallaCertificationProposal certification,
+    MallaCertificationMembershipProposal membership,
+  ) =>
+      certifications.contains(certification) &&
+      (certification.decision == MallaProposalDecision.suggested ||
+          certification.decision == MallaProposalDecision.accepted) &&
+      certification.memberships.contains(membership) &&
+      certification.evidence.any((item) => item.trim().isNotEmpty) &&
+      membership.evidence.any((item) => item.trim().isNotEmpty) &&
+      courseById(membership.courseId) != null;
+
+  void acceptCertificationMembership(
+    MallaCertificationProposal certification,
+    MallaCertificationMembershipProposal membership,
+  ) {
+    if (!canAcceptCertificationMembership(certification, membership)) return;
+    membership.decision = MallaProposalDecision.accepted;
+    certification.decision = MallaProposalDecision.accepted;
   }
 
   void markManualCourse(String courseId) => _manualCourseIds.add(courseId);

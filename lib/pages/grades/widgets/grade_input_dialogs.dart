@@ -195,7 +195,6 @@ class _TargetGradeDialogState extends State<_TargetGradeDialog> {
                   ),
                   textInputAction: TextInputAction.done,
                   inputFormatters: const [DecimalTextInputFormatter(3)],
-                  onTapOutside: (_) => _unfocus(),
                   onSubmitted: (_) => _save(),
                   decoration: InputDecoration(
                     labelText: widget.spanish ? 'Objetivo' : 'Goal',
@@ -381,7 +380,6 @@ class _EvaluationGradeDialogState extends State<_EvaluationGradeDialog> {
                     ),
                     textInputAction: TextInputAction.next,
                     inputFormatters: const [DecimalTextInputFormatter(3)],
-                    onTapOutside: (_) => _unfocus(),
                     onSubmitted: (_) => _weightFocusNode.requestFocus(),
                     decoration: InputDecoration(
                       labelText: widget.spanish
@@ -405,7 +403,6 @@ class _EvaluationGradeDialogState extends State<_EvaluationGradeDialog> {
                       ),
                       textInputAction: TextInputAction.done,
                       inputFormatters: const [DecimalTextInputFormatter(2)],
-                      onTapOutside: (_) => _unfocus(),
                       onSubmitted: (_) => _save(),
                       decoration: InputDecoration(
                         labelText: widget.spanish
@@ -579,7 +576,6 @@ class _GradeSettingsDialogState extends State<_GradeSettingsDialog> {
                           ),
                           textInputAction: TextInputAction.next,
                           inputFormatters: const [DecimalTextInputFormatter(3)],
-                          onTapOutside: (_) => _unfocus(),
                           onSubmitted: (_) => _maxFocusNode.requestFocus(),
                           decoration: InputDecoration(
                             labelText: widget.spanish
@@ -600,7 +596,6 @@ class _GradeSettingsDialogState extends State<_GradeSettingsDialog> {
                           ),
                           textInputAction: TextInputAction.next,
                           inputFormatters: const [DecimalTextInputFormatter(3)],
-                          onTapOutside: (_) => _unfocus(),
                           onSubmitted: (_) => _passFocusNode.requestFocus(),
                           decoration: InputDecoration(
                             labelText: widget.spanish
@@ -622,7 +617,6 @@ class _GradeSettingsDialogState extends State<_GradeSettingsDialog> {
                     ),
                     textInputAction: TextInputAction.done,
                     inputFormatters: const [DecimalTextInputFormatter(3)],
-                    onTapOutside: (_) => _unfocus(),
                     onSubmitted: (_) => _unfocus(),
                     decoration: InputDecoration(
                       labelText: widget.spanish

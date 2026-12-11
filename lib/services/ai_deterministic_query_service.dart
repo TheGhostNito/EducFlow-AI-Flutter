@@ -15,6 +15,8 @@ enum AiDeterministicQueryKind {
   schedule,
   teachers,
   rooms,
+  grades,
+  unsupportedAction,
   gemini,
 }
 
@@ -52,7 +54,7 @@ class AiDeterministicQueryService {
   AiDeterministicQueryKind classify(String message) {
     final String text = _normalize(message);
     if (text.isEmpty) return AiDeterministicQueryKind.gemini;
-    if (_isEnglish(message) &&
+    if (isEnglish(message) &&
         RegExp(r'\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b').hasMatch(message)) {
       // En inglés el orden día/mes frente a mes/día no es inequívoco.
       return AiDeterministicQueryKind.gemini;
@@ -61,8 +63,16 @@ class AiDeterministicQueryService {
     // Crear o modificar un plan requiere contexto, razonamiento y una
     // propuesta confirmable. Esta intención tiene prioridad aunque la frase
     // también mencione horarios, clases, tareas o evaluaciones.
-    if (_isStudyPlanIntent(text)) {
+    if (isStudyPlanIntent(message)) {
       return AiDeterministicQueryKind.gemini;
+    }
+    if (_academicWrite.hasMatch(text)) {
+      return RegExp(r'^(?:como|how)\b').hasMatch(text)
+          ? AiDeterministicQueryKind.gemini
+          : AiDeterministicQueryKind.unsupportedAction;
+    }
+    if (_gradeIntent.hasMatch(text) && !_conceptualGrade.hasMatch(text)) {
+      return AiDeterministicQueryKind.grades;
     }
 
     // Las solicitudes creativas o de recomendación conservan el contexto y el
@@ -213,18 +223,38 @@ class AiDeterministicQueryService {
     return AiDeterministicQueryKind.gemini;
   }
 
-  bool _isStudyPlanIntent(String text) {
+  static final _academicWrite = RegExp(
+    r'\b(crea(?:r|me)?|agrega(?:r|me)?|anade(?:me)?|anadir|anota(?:r|me)?|registra(?:r|me)?|programa(?:r|me)?|agenda(?:r|me)?|'
+    r'guarda(?:r|me)?|ingresa(?:r|me)?|pon(?:me|er)?|hazme|edita(?:r)?|modifica(?:r)?|cambia(?:r)?|elimina(?:r)?|borra(?:r)?|cancela(?:r)?|'
+    r'create|add|schedule|save|record|edit|update|delete|remove|cancel)\s+'
+    r'(?:(?:una?|la|el|las|los|mi|mis|me|nuev[oa]s?|otr[oa]s?|que|an?|the|my|new|another|for|para|hoy|manana|tomorrow|today)\s+){0,5}'
+    r'(?:tareas?|evaluacion(?:es)?|examen(?:es)?|pruebas?|asignaturas?|notas?|tasks?|assignments?|assessments?|exams?|grades?)\b',
+  );
+  static final _gradeIntent = RegExp(
+    r'\b(notas?|promedios?|calificaciones?|rendimiento|grades?|marks?|averages?|gpa)\b|'
+    r'\b(cuanto (?:me )?saque|como voy en|cuanto necesito para (?:pasar|aprobar)|what did i score)\b',
+  );
+  static final _conceptualGrade = RegExp(
+    r'^(?:que (?:es|significa)|what (?:is|does)|como se calcula|how (?:do you|to) calculate)\s+(?:un[ao]? |an? |el |la |the )?(?:promedio|average|gpa|nota|grade)\b(?!.*\b(?:mi|mis|my)\b)',
+  );
+
+  bool isStudyPlanIntent(String message) {
+    final text = _normalize(message);
     final mentionsPlan = _containsAny(text, const [
       'plan de estudio',
       'plan de estudios',
       'plan estudio',
+      'plan para',
+      'plan de repaso',
       'study plan',
+      'plan for',
       'study schedule',
       'cronograma de estudio',
       'sesiones de estudio',
       'sesiones de repaso',
     ]);
     if (mentionsPlan) return true;
+    if (_academicWrite.hasMatch(text)) return false;
 
     final mentionsStudy = _containsAny(text, const [
       'estudio',
@@ -249,7 +279,15 @@ class AiDeterministicQueryService {
 
   Future<String?> tryResolve(String message) async {
     final AiDeterministicQueryKind kind = classify(message);
-    if (kind == AiDeterministicQueryKind.gemini) return null;
+    if (kind == AiDeterministicQueryKind.gemini ||
+        kind == AiDeterministicQueryKind.grades) {
+      return null;
+    }
+    if (kind == AiDeterministicQueryKind.unsupportedAction) {
+      return isEnglish(message)
+          ? 'The assistant cannot make that change. Use the corresponding section of EducFlow AI.'
+          : 'El asistente aún no puede realizar ese cambio. Usa la sección correspondiente de EducFlow AI.';
+    }
 
     final Stopwatch stopwatch = Stopwatch()..start();
     _log('deterministic_route_started', {'route': kind.name});
@@ -281,7 +319,7 @@ class AiDeterministicQueryService {
   }
 
   Future<String> _resolve(AiDeterministicQueryKind kind, String message) async {
-    final english = _isEnglish(message);
+    final english = isEnglish(message);
     return switch (kind) {
       AiDeterministicQueryKind.greeting =>
         english
@@ -298,7 +336,9 @@ class AiDeterministicQueryService {
       AiDeterministicQueryKind.schedule => await _resolveSchedule(message),
       AiDeterministicQueryKind.teachers => await _resolveTeachers(message),
       AiDeterministicQueryKind.rooms => await _resolveRooms(message),
-      AiDeterministicQueryKind.gemini => throw StateError(
+      AiDeterministicQueryKind.gemini ||
+      AiDeterministicQueryKind.grades ||
+      AiDeterministicQueryKind.unsupportedAction => throw StateError(
         'Una ruta Gemini no debe resolverse localmente.',
       ),
     };
@@ -883,7 +923,9 @@ class AiDeterministicQueryService {
     return remaining.isEmpty && text.isNotEmpty;
   }
 
-  bool _isEnglish(String message) {
+  bool _isEnglish(String message) => isEnglish(message);
+
+  bool isEnglish(String message) {
     final text = _normalize(message);
     return _containsAnyWord(text, const ['hello', 'hi', 'hey']) ||
         _containsAnyWord(text, const [
@@ -902,6 +944,14 @@ class AiDeterministicQueryService {
           'tasks',
           'assessments',
           'schedule',
+          'study',
+          'grades',
+          'grade',
+          'average',
+          'create',
+          'add',
+          'assignment',
+          'task',
         ]);
   }
 

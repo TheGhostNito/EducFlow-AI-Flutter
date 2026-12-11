@@ -1,14 +1,17 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:ionicons/ionicons.dart';
 
+import '../../core/auth/session_controller.dart';
 import '../../core/navigation/main_navigation.dart';
 import '../../models/horario_ocr_result.dart';
 import '../../models/horario_importacion.dart';
 import '../../services/horario_importacion_service.dart';
 import '../../services/horario_ocr_document_service.dart';
 import '../../services/horario_ocr_extraction_service.dart';
+import '../../services/horario_ocr_failure.dart';
 import '../../services/ocr_file_picker_service.dart';
 import '../../widgets/app_transparent_app_bar.dart';
 import '../../widgets/app_scroll_header.dart';
@@ -24,6 +27,7 @@ class HorarioOcrDiagnosticPage extends StatefulWidget {
     this.importacionGateway,
     this.writesEnabled = HorarioImportacionConfig.writesEnabled,
     this.showDeveloperDiagnostics = false,
+    this.failureLogger = HorarioOcrFailure.logLocally,
   });
 
   final bool spanish;
@@ -31,6 +35,7 @@ class HorarioOcrDiagnosticPage extends StatefulWidget {
   final HorarioImportacionGateway? importacionGateway;
   final bool writesEnabled;
   final bool showDeveloperDiagnostics;
+  final HorarioOcrFailureLogger failureLogger;
 
   @override
   State<HorarioOcrDiagnosticPage> createState() =>
@@ -39,22 +44,63 @@ class HorarioOcrDiagnosticPage extends StatefulWidget {
 
 class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
   late final HorarioOcrDocumentGateway _gateway;
+  ValueListenable<HorarioOcrAvailability>? _availability;
+  HorarioOcrDocumentService? _documentService;
+  SessionTicket? _session;
+  int _sessionVersion = 0;
+  MaterialPageRoute<bool>? _reviewRoute;
   late final HorarioImportacionGateway? _importacionGateway;
   OcrPickedFile? _file;
   HorarioOcrRunOutcome? _outcome;
   bool _selecting = false;
   bool _processing = false;
   bool _deleting = false;
-  String? _error;
+  HorarioOcrFailure? _failure;
   final ScrollController _scrollController = ScrollController();
   double _headerProgress = 0;
 
   String _t(String es, String en) => widget.spanish ? es : en;
 
+  bool get _canAnalyze =>
+      !_processing &&
+      !_selecting &&
+      (_availability?.value ?? HorarioOcrAvailability.ready) ==
+          HorarioOcrAvailability.ready;
+
+  String? get _visibleError {
+    final String? pending = _processing
+        ? null
+        : switch (_availability?.value) {
+            HorarioOcrAvailability.running => _t(
+              'El intento anterior sigue pendiente. Podrás analizar cuando confirmemos que terminó.',
+              'The previous attempt is still pending. You can analyze once we confirm it has finished.',
+            ),
+            HorarioOcrAvailability.unconfirmed => _t(
+              'No pudimos confirmar que terminó el intento anterior. El análisis de esta cuenta sigue bloqueado.',
+              'We could not confirm that the previous attempt finished. Analysis remains blocked for this account.',
+            ),
+            _ => null,
+          };
+    final messages = [
+      ?_failure?.userMessage(
+        spanish: widget.spanish,
+        canRetry: pending == null,
+      ),
+      ?pending,
+    ];
+    return messages.isEmpty ? null : messages.join('\n');
+  }
+
   @override
   void initState() {
     super.initState();
     _gateway = widget.gateway ?? HorarioOcrDocumentService();
+    if (_gateway case final HorarioOcrDocumentService service) {
+      _documentService = service;
+      _session = service.captureSession();
+      _availability = service.availability;
+      _availability!.addListener(_availabilityChanged);
+    }
     _importacionGateway =
         widget.importacionGateway ??
         (widget.writesEnabled ? HorarioImportacionService() : null);
@@ -63,8 +109,41 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
 
   @override
   void dispose() {
+    _availability?.removeListener(_availabilityChanged);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _availabilityChanged() {
+    if (!mounted) return;
+    final next = _documentService?.captureSession();
+    final sessionChanged =
+        next?.uid != _session?.uid || next?.generation != _session?.generation;
+    setState(() {
+      if (!sessionChanged) return;
+      _session = next;
+      _sessionVersion++;
+      _file = null;
+      _outcome = null;
+      _failure = null;
+      _selecting = false;
+      _processing = false;
+    });
+    final route = _reviewRoute;
+    if (sessionChanged && route != null) {
+      _reviewRoute = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+  }
+
+  bool _isCurrent(int version) {
+    if (!mounted || version != _sessionVersion) return false;
+    final service = _documentService;
+    if (service == null) return true;
+    final session = _session;
+    return session != null && service.isCurrentSession(session);
   }
 
   void _updateHeader() {
@@ -76,101 +155,115 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
 
   Future<void> _pick() async {
     if (_selecting || _processing) return;
+    final version = _sessionVersion;
+    if (!_isCurrent(version)) return;
     setState(() {
       _selecting = true;
-      _error = null;
+      _failure = null;
     });
     try {
       final file = await _gateway.pickDocument();
-      if (!mounted || file == null) return;
+      if (!_isCurrent(version) || file == null) return;
       setState(() {
         _file = file;
         _outcome = null;
       });
     } catch (error) {
-      if (mounted) setState(() => _error = _safeError(error));
+      if (_isCurrent(version)) _reportFailure(error, HorarioOcrStage.selection);
     } finally {
-      if (mounted) setState(() => _selecting = false);
+      if (_isCurrent(version)) setState(() => _selecting = false);
     }
   }
 
   Future<void> _process() async {
     final file = _file;
-    if (file == null || _processing) return;
+    final version = _sessionVersion;
+    if (file == null || !_canAnalyze || !_isCurrent(version)) return;
+    final failureLogger = widget.failureLogger;
     setState(() {
       _processing = true;
-      _error = null;
+      _failure = null;
       _outcome = null;
     });
     try {
+      if (!_isCurrent(version)) return;
       final outcome = await _gateway.extractWithDiagnostics(file);
-      if (!mounted) return;
+      if (!_isCurrent(version)) return;
+      final revisable =
+          outcome.result.subjects.isNotEmpty ||
+          outcome.result.pendingReview.contains(
+            'document_layout_requires_review',
+          );
+      if (!widget.showDeveloperDiagnostics && !revisable) {
+        throw HorarioOcrFailure.noSubjects;
+      }
       setState(() => _outcome = outcome);
-      if (!widget.showDeveloperDiagnostics &&
-          outcome.result.subjects.isNotEmpty) {
+      if (!widget.showDeveloperDiagnostics && revisable) {
         await _openReview(outcome.result);
       }
     } catch (error) {
-      if (mounted) setState(() => _error = _safeError(error));
+      final failure = HorarioOcrFailure.from(
+        error,
+        stage: HorarioOcrStage.analysis,
+      );
+      failureLogger(failure);
+      if (_isCurrent(version)) {
+        setState(() => _failure = failure);
+      }
     } finally {
-      if (mounted) setState(() => _processing = false);
+      if (_isCurrent(version)) setState(() => _processing = false);
     }
   }
 
-  String _safeError(Object error) {
-    final value = error.toString().replaceFirst(
-      RegExp(r'^\w+Exception:\s*'),
-      '',
-    );
-    return value.isEmpty
-        ? _t(
-            'No fue posible analizar el documento.',
-            'Document analysis failed.',
-          )
-        : value;
+  void _reportFailure(Object error, HorarioOcrStage stage) {
+    if (!mounted) return;
+    final failure = HorarioOcrFailure.from(error, stage: stage);
+    widget.failureLogger(failure);
+    setState(() => _failure = failure);
   }
 
   Future<void> _openReview(HorarioOcrResult result) async {
+    final version = _sessionVersion;
     final file = _file;
-    if (file == null) return;
-    final saved = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
-        builder: (_) => HorarioOcrReviewPage(
-          result: result,
-          spanish: widget.spanish,
-          documentHash: result.documentHash,
-          sourceName: file.name,
-          originalFile: file,
-          importacionGateway: _importacionGateway,
-          writesEnabled: widget.writesEnabled,
+    if (file == null || !_isCurrent(version)) return;
+    final route = MaterialPageRoute<bool>(
+      builder: (_) => HorarioOcrReviewPage(
+        result: result,
+        spanish: widget.spanish,
+        documentHash: result.documentHash,
+        sourceName: file.name,
+        originalFile: file,
+        importacionGateway: _importacionGateway,
+        writesEnabled: widget.writesEnabled,
+      ),
+    );
+    _reviewRoute = route;
+    final saved = await Navigator.of(context).push(route);
+    if (identical(_reviewRoute, route)) _reviewRoute = null;
+    if (!mounted || saved != true || !_isCurrent(version)) return;
+    if (!widget.showDeveloperDiagnostics) {
+      final navigator = Navigator.of(context);
+      MainNavigation.goTo(context, SeccionPrincipal.horario);
+      if (navigator.canPop()) navigator.pop(true);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _t(
+            'Horario importado correctamente.',
+            'Schedule imported successfully.',
+          ),
         ),
       ),
     );
-    if (saved == true && mounted) {
-      if (!widget.showDeveloperDiagnostics) {
-        final navigator = Navigator.of(context);
-        MainNavigation.goTo(context, SeccionPrincipal.horario);
-        if (navigator.canPop()) navigator.pop(true);
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            _t(
-              'Horario importado correctamente.',
-              'Schedule imported successfully.',
-            ),
-          ),
-        ),
-      );
-    }
   }
 
   Future<void> _deleteImport() async {
     if (!widget.writesEnabled || _deleting) return;
     setState(() {
       _deleting = true;
-      _error = null;
+      _failure = null;
     });
     try {
       final imports = await _importacionGateway!.listar();
@@ -259,7 +352,7 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
         ),
       );
     } catch (error) {
-      if (mounted) setState(() => _error = _safeError(error));
+      _reportFailure(error, HorarioOcrStage.deletion);
     } finally {
       if (mounted) setState(() => _deleting = false);
     }
@@ -321,7 +414,7 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
                               const SizedBox(height: 14),
                               FilledButton.icon(
                                 key: const Key('horario-ocr-process-document'),
-                                onPressed: _processing ? null : _process,
+                                onPressed: _canAnalyze ? _process : null,
                                 style: FilledButton.styleFrom(
                                   minimumSize: const Size.fromHeight(52),
                                   shape: RoundedRectangleBorder(
@@ -348,7 +441,7 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
                                 ),
                               ),
                             ],
-                            if (_error case final error?) ...[
+                            if (_visibleError case final error?) ...[
                               const SizedBox(height: 16),
                               _errorCard(error),
                             ],
@@ -652,7 +745,7 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
               const SizedBox(height: 12),
               FilledButton.tonalIcon(
                 key: const Key('horario-ocr-process-document'),
-                onPressed: _processing ? null : _process,
+                onPressed: _canAnalyze ? _process : null,
                 icon: _processing
                     ? const SizedBox.square(
                         dimension: 18,
@@ -668,7 +761,7 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
                 ),
               ),
             ],
-            if (_error case final error?) ...[
+            if (_visibleError case final error?) ...[
               const SizedBox(height: 16),
               _errorCard(error),
             ],
@@ -779,7 +872,29 @@ class _HorarioOcrDiagnosticPageState extends State<HorarioOcrDiagnosticPage> {
     color: Theme.of(context).colorScheme.errorContainer,
     child: Padding(
       padding: const EdgeInsets.all(16),
-      child: Text(error, key: const Key('horario-ocr-error')),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(error, key: const Key('horario-ocr-error')),
+          if (_availability?.value == HorarioOcrAvailability.unconfirmed ||
+              (!_processing &&
+                  _availability?.value == HorarioOcrAvailability.running))
+            TextButton(
+              key: const Key('horario-ocr-manual-schedule'),
+              onPressed: () {
+                final navigator = Navigator.of(context);
+                MainNavigation.goTo(context, SeccionPrincipal.horario);
+                if (navigator.canPop()) navigator.pop();
+              },
+              child: Text(
+                _t(
+                  'Ir a Horario para editar manualmente',
+                  'Go to Schedule to edit manually',
+                ),
+              ),
+            ),
+        ],
+      ),
     ),
   );
 
